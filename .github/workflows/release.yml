@@ -5,8 +5,8 @@ name: Release
 # https://docs.astral.sh/uv/guides/package/#publishing-your-package
 
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
   contents: read
