@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .jsonrepair import JSONRepairError, loads, parse_prefix
+from .jsonrepair import JSONRepairError, loads, parse_prefix, strict_prefix
 from .schema import ToolIndex
 
 __all__ = [
@@ -277,6 +277,34 @@ def find_fences(text: str, skip: list[tuple[int, int]] | None = None, limit: int
 
 
 _BACKTICKS = re.compile(r"`+")
+_SINGLE_SPAN = re.compile(r"`[^`]*`")
+
+
+def _pair_runs(line: str) -> list[tuple[int, int]]:
+    """Pair each backtick run with the next run of the same length (linear)."""
+    starts: list[int] = []
+    ends: list[int] = []
+    for m in _BACKTICKS.finditer(line):
+        a, b = m.span()
+        starts.append(a)
+        ends.append(b)
+    n = len(starts)
+    nxt = [-1] * n
+    last: dict[int, int] = {}
+    for i in range(n - 1, -1, -1):
+        length = ends[i] - starts[i]
+        nxt[i] = last.get(length, -1)
+        last[length] = i
+    out: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        j = nxt[i]
+        if j < 0:
+            i += 1
+        else:
+            out.append((starts[i], ends[j]))
+            i = j + 1
+    return out
 
 
 def inline_code_spans(text: str) -> list[tuple[int, int]]:
@@ -289,21 +317,13 @@ def inline_code_spans(text: str) -> list[tuple[int, int]]:
     line_start = 0
     for line in text.split("\n"):
         if "`" in line and not _FENCE_LINE.match(line):
-            runs = [(m.start(), m.end()) for m in _BACKTICKS.finditer(line)]
-            nxt: list[int | None] = [None] * len(runs)
-            last: dict[int, int] = {}
-            for i in range(len(runs) - 1, -1, -1):
-                length = runs[i][1] - runs[i][0]
-                nxt[i] = last.get(length)
-                last[length] = i
-            i = 0
-            while i < len(runs):
-                j = nxt[i]
-                if j is None:
-                    i += 1
-                    continue
-                spans.append((line_start + runs[i][0], line_start + runs[j][1]))
-                i = j + 1
+            if "``" not in line:
+                # Only single backticks: each pairs with the next one (C speed).
+                spans.extend(
+                    (line_start + a, line_start + b) for a, b in (m.span() for m in _SINGLE_SPAN.finditer(line))
+                )
+            else:
+                spans.extend((line_start + a, line_start + b) for a, b in _pair_runs(line))
         line_start += len(line) + 1
     return spans
 
@@ -389,32 +409,30 @@ def _reasoning_close(text: str, inner: int) -> int:
 def _close_outside_code(text: str, inner: int, tag: str) -> int:
     """First ``tag`` at or after ``inner`` that is not inside a code span on its line.
 
-    Linear: each line's code spans are computed once, however many
-    candidates the line holds.
+    Linear: each line holding a candidate has its code spans computed once,
+    and then only the gaps between spans are searched (``tag`` holds no
+    backtick, so it can never straddle a span's edge).
     """
     pos = text.find(tag, inner)
-    cached_line = -1
-    spans: list[tuple[int, int]] = []
-    span_starts: list[int] = []
-    prev = inner
-    line_start = inner
     while pos != -1:
-        # only scan the text since the previous candidate for a line break
-        nl = text.rfind("\n", prev, pos)
-        if nl != -1:
-            line_start = nl + 1
-        prev = pos
-        if line_start != cached_line:
-            line_end = text.find("\n", pos)
-            line_end = len(text) if line_end == -1 else line_end
-            spans = inline_code_spans(text[line_start:line_end])
-            span_starts = [a for a, _ in spans]
-            cached_line = line_start
-        rel = pos - line_start
-        k = bisect.bisect_left(span_starts, rel) - 1
-        if not (k >= 0 and spans[k][0] < rel < spans[k][1]):
-            return pos
-        pos = text.find(tag, pos + 1)
+        line_start = max(text.rfind("\n", inner, pos) + 1, inner)
+        line_end = text.find("\n", pos)
+        line_end = len(text) if line_end == -1 else line_end
+        cur = pos
+        for a, b in inline_code_spans(text[line_start:line_end]):
+            a += line_start
+            b += line_start
+            if b <= cur:
+                continue
+            if a > cur:
+                hit = text.find(tag, cur, a)
+                if hit != -1:
+                    return hit
+            cur = b
+        hit = text.find(tag, cur, line_end)
+        if hit != -1:
+            return hit
+        pos = text.find(tag, line_end)
     return -1
 
 
@@ -474,16 +492,24 @@ def find_think_regions(text: str, mode: str = "leading") -> list[tuple[int, int,
     return []
 
 
+_NOT_NEWLINE = re.compile(r"[^\n]")
+
+
 def mask(text: str, spans: list[tuple[int, int]]) -> str:
     """Replace each span with spaces (newlines kept) so offsets stay valid."""
     if not spans:
         return text
-    chars = list(text)
-    for a, b in spans:
-        for i in range(max(a, 0), min(b, len(chars))):
-            if chars[i] != "\n":
-                chars[i] = " "
-    return "".join(chars)
+    pieces: list[str] = []
+    pos = 0
+    for a, b in sorted((max(a, 0), min(b, len(text))) for a, b in spans):
+        a = max(a, pos)
+        if b <= a:
+            continue
+        pieces.append(text[pos:a])
+        pieces.append(_NOT_NEWLINE.sub(" ", text[a:b]))
+        pos = b
+    pieces.append(text[pos:])
+    return "".join(pieces)
 
 
 # ---------------------------------------------------------------------------
@@ -1013,10 +1039,15 @@ def _parse_json_sequence(
             break
         if stop_at_text and body[i] not in "{[":
             break
-        try:
-            value, i, fixed = parse_prefix(body, i, allow_truncated=allow_truncated and ctx.allow_truncated)
-        except JSONRepairError as exc:
-            raise _Bad(f"tool call is not valid JSON ({exc})") from None
+        fast = None if stop_at_text else strict_prefix(body, i)  # body is one call's text here
+        if fast is not None:
+            value, i = fast
+            fixed = []
+        else:
+            try:
+                value, i, fixed = parse_prefix(body, i, allow_truncated=allow_truncated and ctx.allow_truncated)
+            except JSONRepairError as exc:
+                raise _Bad(f"tool call is not valid JSON ({exc})") from None
         repairs.extend(fixed)
         end = i
         items = value if isinstance(value, list) else [value]

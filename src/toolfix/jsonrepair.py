@@ -24,7 +24,7 @@ import math
 import re
 from typing import Any
 
-__all__ = ["JSONRepairError", "loads", "parse_prefix"]
+__all__ = ["JSONRepairError", "loads", "parse_prefix", "strict_prefix"]
 
 _NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
 # Unambiguous (``\d+(?:\.\d*)?`` rather than ``\d+\.?\d*``) so a long digit
@@ -33,6 +33,8 @@ _TRAILING_NUMBER = re.compile(r"(?<![\w\"'])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][
 # runs of string characters that need no escape handling or repair note
 _PLAIN_DQ = re.compile(r'[^"\\\n\r\t]+')
 _PLAIN_SQ = re.compile(r"[^'\\\n\r\t]+")
+# a complete string (either quote, escapes skipped) or one bracket
+_BRACKET_OR_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'|[{}\[\]]', re.DOTALL)
 _IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$\-]*")
 _WS = " \t\r\n"
 _LITERALS = {
@@ -294,33 +296,29 @@ def parse_prefix(text: str, start: int = 0, *, allow_truncated: bool = False) ->
     return value, parser.pos, parser.repairs
 
 
+def _ends_in_number(body: str) -> bool:
+    # A number is made only of these characters, so the search starts where
+    # the trailing run of them starts (linear, and C speed).
+    tail = len(body.rstrip("0123456789.eE+-"))
+    return _TRAILING_NUMBER.search(body, tail) is not None
+
+
 def _close_truncated(text: str, begin: int) -> Any:
     """Re-parse text with the missing closers appended (bounded and exact)."""
     stack: list[str] = []
-    in_string: str | None = None
-    i = begin
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_string:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == in_string:
-                in_string = None
-        elif ch in "\"'":
-            in_string = ch
-        elif ch == "{":
+    # Strings are skipped whole by the regex, so only brackets reach Python.
+    for m in _BRACKET_OR_STRING.finditer(text, begin):
+        ch = m.group()
+        if ch == "{":
             stack.append("}")
         elif ch == "[":
             stack.append("]")
         elif ch in "}]" and stack:
             stack.pop()
-        i += 1
     body = text[begin:].rstrip()
     if body.endswith(","):
         body = body[:-1]
-    elif _TRAILING_NUMBER.search(body):
+    elif _ends_in_number(body):
         # "timeout": 1 may have been "timeout": 120: a number at the very end
         # is not known to be complete.
         raise JSONRepairError("input ends inside a number")
@@ -331,6 +329,21 @@ def _close_truncated(text: str, begin: int) -> Any:
     if parser.pos != len(fixed):
         raise JSONRepairError("could not close truncated value")
     return value
+
+
+_STRICT = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float)
+
+
+def strict_prefix(text: str, start: int) -> tuple[Any, int] | None:
+    """Strict JSON value at ``start`` (C speed), or ``None`` if it is not strict JSON.
+
+    Only for text that holds one call: a failure's error message counts the
+    line breaks before it, so it costs the length of ``text``.
+    """
+    try:
+        return _STRICT.raw_decode(text, start)
+    except (ValueError, RecursionError):
+        return None
 
 
 def loads(text: str, *, allow_truncated: bool = True) -> tuple[Any, list[str]]:
