@@ -200,6 +200,9 @@ def test_upstream_unreachable_gives_502(make_proxy):
         assert r.status_code == 502
         assert r.json()["error"]["type"] == "upstream_unreachable"
     assert p.app.stats.upstream_errors == 2
+    lines = p.log_lines(2)
+    assert f"502 POST /v1/chat/completions model=x upstream error: could not connect to upstream {dead}" in lines[0]
+    assert f"502 GET /v1/models upstream error: could not connect to upstream {dead}" in lines[1]
 
 
 def test_other_paths_and_headers_pass_through(proxy):

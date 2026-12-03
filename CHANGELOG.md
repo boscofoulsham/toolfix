@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - `toolfix serve`: OpenAI-compatible proxy that repairs tool calls written into `message.content` for requests that define tools, and passes everything else through untouched.
-- Parsers for Hermes (`<tool_call>` JSON), Qwen3-Coder XML (including a missing opening tag), Mistral `[TOOL_CALLS]` (tokenizer v3, v11 and v13 layouts), Llama JSON and `<|python_tag|>`, pythonic lists, DeepSeek V3/R1/V3.1 special tokens, gpt-oss harmony, Gemma 4 / FunctionGemma, and fenced JSON.
+- Parsers for Hermes (`<tool_call>` JSON), Qwen3-Coder XML (including a missing opening tag), Mistral `[TOOL_CALLS]` (tokeniser layouts before v11, v11, and v13 and later), Llama JSON and `<|python_tag|>`, pythonic lists, DeepSeek V3/R1/V3.1 special tokens, gpt-oss harmony, Gemma 4 / FunctionGemma, and fenced JSON.
 - Recovery of tool calls emitted inside `<think>` or the `reasoning_content`/`reasoning` field when nothing else was returned.
 - Normalisation of native tool calls: object or invalid-JSON `arguments`, missing ids, wrong-case names, `finish_reason`.
 - Conservative JSON repair and JSON-schema type coercion for arguments; anything ambiguous is left unchanged and marked `x-toolfix: unparsed`.

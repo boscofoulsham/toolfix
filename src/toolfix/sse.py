@@ -6,7 +6,7 @@
   when asked not to.
 
 Chunk layout follows the OpenAI streaming reference
-(https://platform.openai.com/docs/api-reference/chat-streaming): a first
+(https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events): a first
 delta with the role, content deltas, tool call deltas carrying ``index``,
 ``id``, ``type`` and ``function.name`` on the first fragment and
 ``function.arguments`` afterwards, a final chunk with ``finish_reason``, an

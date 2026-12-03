@@ -306,9 +306,13 @@ def mask(text: str, spans: list[tuple[int, int]]) -> str:
 
 # ---------------------------------------------------------------------------
 # 1. DeepSeek V3 / R1 / V3.1 special tokens
-# Format (vLLM deepseek_v3 / deepseek_v31 tool parsers and the DeepSeek-V3.1
-# chat template shipped in vLLM's examples/tool_chat_template_deepseekv31.jinja,
-# https://docs.vllm.ai/en/stable/features/tool_calling.html):
+# Format (vLLM deepseek_v3 / deepseek_v31 tool parsers,
+# https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/deepseekv3_tool_parser.py
+# https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/deepseekv31_tool_parser.py
+# and the DeepSeek-V3.1 template,
+# https://github.com/vllm-project/vllm/blob/v0.11.0/examples/tool_chat_template_deepseekv31.jinja ;
+# model list: https://docs.vllm.ai/en/stable/features/tool_calling.html).
+# Not confirmed against DeepSeek's own documentation.
 #   V3/R1: <｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME
 #          ```json\n{...}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>
 #   V3.1:  <｜tool▁calls▁begin｜><｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{...}
@@ -492,8 +496,9 @@ def extract_gemma(text: str, ctx: Context) -> Extraction:
 
 # ---------------------------------------------------------------------------
 # 4. Mistral [TOOL_CALLS]
-# Formats (mistral-common instruct tokenizers, src/mistral_common/tokens/
-# tokenizers/instruct.py; vLLM mistral tool parser,
+# Formats (mistral-common instruct tokenizers,
+# https://github.com/mistralai/mistral-common/blob/main/src/mistral_common/tokens/tokenizers/instruct.py
+# and the vLLM mistral tool parser docs,
 # https://docs.vllm.ai/en/stable/features/tool_calling.html):
 #   tokenizer < v11: [TOOL_CALLS][{"name": "f", "arguments": {...}}, ...]
 #   tokenizer v11:   [TOOL_CALLS]f[CALL_ID]abc123def[ARGS]{...}
@@ -555,12 +560,15 @@ def extract_mistral(text: str, ctx: Context) -> Extraction:
 
 # ---------------------------------------------------------------------------
 # 5. <tool_call> tags: Hermes JSON and Qwen3-Coder XML
-# Hermes / Qwen2.5 / Qwen3 / QwQ (vLLM hermes parser and
-# examples/tool_chat_template_hermes.jinja; Qwen recommends Hermes-style tool
-# use, https://qwen.readthedocs.io/en/latest/framework/function_call.html):
+# Hermes / Qwen2.5 / Qwen3 / QwQ (vLLM hermes parser,
+# https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/hermes_tool_parser.py
+# and https://github.com/vllm-project/vllm/blob/v0.11.0/examples/tool_chat_template_hermes.jinja ;
+# Qwen recommends Hermes-style tool use,
+# https://qwen.readthedocs.io/en/latest/framework/function_call.html):
 #   <tool_call>\n{"name": "f", "arguments": {...}}\n</tool_call>
 # Qwen3-Coder / Qwen3.5 XML (vLLM qwen3_xml / qwen3_coder parser,
-# https://docs.vllm.ai/en/stable/features/tool_calling.html):
+# https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/entrypoints/openai/tool_parsers/qwen3coder_tool_parser.py
+# model list: https://docs.vllm.ai/en/stable/features/tool_calling.html):
 #   <tool_call>\n<function=f>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>
 # Parameter values are raw text; like vLLM, one leading and one trailing
 # newline is removed and the value is converted using the tool's JSON schema.
@@ -756,7 +764,8 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
 # Llama 3.1 prompt format
 # (https://dev.meta.ai/llama/docs/model-cards-and-prompt-formats/llama3_1):
 # custom tools answer {"name": "f", "parameters": {...}}; <|python_tag|> marks
-# a tool call. Llama 3.x may separate several calls with ';' (vLLM llama3_json).
+# a tool call. Llama 3.x may separate several calls with ';' (vLLM llama3_json,
+# https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/entrypoints/openai/tool_parsers/llama_tool_parser.py).
 # Built-in tool calls such as brave_search.call(...) are not JSON and are left
 # alone.
 # ---------------------------------------------------------------------------
@@ -853,8 +862,9 @@ def extract_fenced(text: str, ctx: Context) -> Extraction:
 
 
 # ---------------------------------------------------------------------------
-# 8. Bare JSON (Llama 3.1/3.2/3.3 JSON tool calling, and many other models)
-# {"name": "f", "parameters": {...}} per the Llama 3.1 prompt format page;
+# 8. Bare JSON (Llama 3.1/3.2/4 JSON tool calling, and many other models)
+# {"name": "f", "parameters": {...}} per the Llama 3.1 prompt format page
+# (https://dev.meta.ai/llama/docs/model-cards-and-prompt-formats/llama3_1);
 # "arguments" is accepted as well. Only accepted when the whole reply (after
 # reasoning, whitespace, a single code fence and Llama end tokens are removed)
 # is one such object, a list of them, or several separated by ';'.

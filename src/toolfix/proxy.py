@@ -200,15 +200,17 @@ class ToolfixApp:
     def _url(self, scope: dict[str, Any]) -> str:
         return upstream_url(self.config.upstream, scope["path"], scope.get("query_string", b"").decode("latin-1"))
 
-    def _upstream_error(self, exc: Exception) -> tuple[int, bytes]:
+    def _upstream_error(self, exc: Exception) -> tuple[int, bytes, str]:
+        """Map an httpx failure to ``(status, json_body, log_message)``."""
         self.stats.upstream_errors += 1
         if isinstance(exc, httpx.TimeoutException):
-            return _error_body(504, f"toolfix: upstream timed out ({type(exc).__name__})", "upstream_timeout")
-        if isinstance(exc, httpx.ConnectError):
-            return _error_body(
-                502, f"toolfix: could not connect to upstream {self.config.upstream}", "upstream_unreachable"
-            )
-        return _error_body(502, f"toolfix: upstream request failed ({type(exc).__name__})", "upstream_error")
+            status, kind, msg = 504, "upstream_timeout", f"upstream timed out ({type(exc).__name__})"
+        elif isinstance(exc, httpx.ConnectError):
+            status, kind, msg = 502, "upstream_unreachable", f"could not connect to upstream {self.config.upstream}"
+        else:
+            status, kind, msg = 502, "upstream_error", f"upstream request failed ({type(exc).__name__})"
+        _, body = _error_body(status, f"toolfix: {msg}", kind)
+        return status, body, msg
 
     # -- pass-through ----------------------------------------------------------
     async def _passthrough(self, scope: dict[str, Any], receive: Any, send: Any, started: float) -> None:
@@ -235,11 +237,9 @@ class ToolfixApp:
         try:
             resp = await self.client.send(req, stream=True)
         except httpx.HTTPError as exc:
-            status, body = self._upstream_error(exc)
+            status, body, msg = self._upstream_error(exc)
             await self._send(send, status, [("content-type", "application/json")], body)
-            self._log(
-                f"{status} {scope['method']} {scope['path']} upstream error: {json.loads(body)['error']['message']}"
-            )
+            self._log(f"{status} {scope['method']} {scope['path']} upstream error: {msg}")
             return
         try:
             out_headers = _filter_headers(resp.headers.raw, set())
@@ -286,11 +286,9 @@ class ToolfixApp:
             try:
                 resp = await self.client.post(self._url(scope), content=payload, headers=headers)
             except httpx.HTTPError as exc:
-                status, err = self._upstream_error(exc)
+                status, err, msg = self._upstream_error(exc)
                 await self._send(send, status, [("content-type", "application/json")], err)
-                self._log(
-                    f"{status} POST {scope['path']} model={model} upstream error: {json.loads(err)['error']['message']}"
-                )
+                self._log(f"{status} POST {scope['path']} model={model} upstream error: {msg}")
                 return
             if resp.status_code >= 400:
                 self.stats.upstream_errors += 1
@@ -403,9 +401,9 @@ class ToolfixApp:
         try:
             resp = await self.client.send(req, stream=True)
         except httpx.HTTPError as exc:
-            status, err = self._upstream_error(exc)
+            status, err, msg = self._upstream_error(exc)
             await self._send(send, status, [("content-type", "application/json")], err)
-            self._log(f"{status} POST {scope['path']} upstream error: {json.loads(err)['error']['message']}")
+            self._log(f"{status} POST {scope['path']} upstream error: {msg}")
             return
         try:
             out_headers = _filter_headers(resp.headers.raw, set())
