@@ -727,9 +727,15 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
                     k = after
                     while k < len(text) and text[k] in " \t\r\n":
                         k += 1
-                    if not text.startswith(_TC_CLOSE, k):
+                    if text.startswith(_TC_CLOSE, k):
+                        end = k + len(_TC_CLOSE)
+                    elif not closed_tag and parsed:
+                        # <tool_call>{complete call} followed by prose and no
+                        # closing tag: the prose stays as content.
+                        end = after
+                        retry.append("missing </tool_call>")
+                    else:
                         raise first from None
-                    end = k + len(_TC_CLOSE)
                     repairs = retry
             else:
                 # Prose that mentions the tag ("wrap calls in <tool_call> tags"):

@@ -105,8 +105,17 @@ def test_closing_tag_inside_an_argument_string():
     ex, calls = run(text)
     assert calls == [("write_file", {"path": "d.md", "content": "Calls end with </tool_call> in Hermes."})]
     assert remaining(text, ex) == "Writing docs.\n\nDone."
-    # without a closing tag after the JSON it stays a failure
+    # a closing tag in the string with junk (not a closing tag) after the JSON stays a failure
     assert run('<tool_call>{"name": "write_file", "arguments": {"content": "a </tool_call> b"}} trailing')[0].failures
+
+
+def test_unclosed_tool_call_followed_by_prose():
+    text = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}\nI will wait for the result.'
+    ex, calls = run(text)
+    assert calls == [("read_file", {"path": "a"})]
+    assert remaining(text, ex) == "I will wait for the result."
+    # finish_reason=length: still fine, the JSON itself is complete
+    assert run(text, allow_truncated=False)[1] == [("read_file", {"path": "a"})]
 
 
 def test_nan_is_not_json():
