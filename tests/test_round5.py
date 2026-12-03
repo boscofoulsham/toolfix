@@ -54,7 +54,10 @@ def deep(n: int) -> str:
 
 def run(content, finish="stop", opts=None, **message):
     out = repair_response(request(), response(content, finish, **message), opts or Options())
-    return out, calls_of(out.response)
+    # load_json, not json.loads: deep arguments must decode on Python 3.10 too
+    msg = out.response["choices"][0]["message"]
+    calls = [(t["function"]["name"], load_json(t["function"]["arguments"])) for t in msg.get("tool_calls") or []]
+    return out, calls
 
 
 def arguments(out) -> list[str]:
@@ -884,4 +887,5 @@ def test_jsontext_any_depth():
         load_json(deep(2000) + " x")
     with pytest.raises(ValueError):
         load_json("﻿" + deep(2000))
-    assert load_json(b"\xef\xbb\xbf" + deep(2000).encode()) == load_json(deep(2000))
+    # compared as text: == on 2000-deep lists recurses in C on Python 3.10
+    assert dumps(load_json(b"\xef\xbb\xbf" + deep(2000).encode())) == deep(2000)
