@@ -288,3 +288,18 @@ def test_examples_demo_runs():
     assert "x-toolfix: repaired  x-toolfix-format: qwen3_coder_xml" in r.stdout
     assert '"finish_reason": "tool_calls"' in r.stdout
     assert "repaired format=qwen3_coder_xml calls=1 retries=0" in r.stdout
+
+
+def test_serve_port_zero_prints_the_real_port(fake):
+    proc = subprocess.Popen(
+        [BIN, "serve", "--upstream", fake.url, "--port", "0", "--quiet"], stderr=subprocess.PIPE, text=True
+    )
+    try:
+        banner = proc.stderr.readline()
+        port = int(banner.split("http://127.0.0.1:")[1].split("/")[0])
+        assert port > 0
+        assert httpx.get(f"http://127.0.0.1:{port}/toolfix/stats", timeout=5).json()["requests"] == 1
+    finally:
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=15)
+    assert proc.returncode == 0

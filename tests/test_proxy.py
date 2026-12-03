@@ -332,3 +332,9 @@ def test_model_name_is_sanitised_in_log(proxy):
     )
     line = proxy.log_lines(1)[-1]
     assert "model=evil?[31m?name?" in line and "\x1b" not in line
+
+
+def test_think_stripped_header(proxy, fake):
+    raw = client(proxy).chat.completions.with_raw_response.create(model="think-plain", messages=MESSAGES, tools=TOOLS)
+    assert raw.headers["x-toolfix"] == "think-stripped"
+    assert raw.parse().choices[0].message.content == "Plain answer."

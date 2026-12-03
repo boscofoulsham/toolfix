@@ -130,6 +130,7 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         }
     },
     "always-empty": {"message": {"role": "assistant", "content": ""}},
+    "think-plain": {"message": {"role": "assistant", "content": "<think>\nshort\n</think>\nPlain answer."}},
     "unparsable": {
         "message": {
             "role": "assistant",

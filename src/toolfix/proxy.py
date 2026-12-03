@@ -321,7 +321,7 @@ class ToolfixApp:
         if outcome.empty:
             self.stats.empty_after_retries += 1
         self._count(outcome)
-        extra = [("x-toolfix", outcome.header() or "unchanged")]
+        extra = [("x-toolfix", outcome.header() or "skipped")]
         if outcome.formats:
             extra.append(("x-toolfix-format", ",".join(outcome.formats)))
         if attempts > 1:

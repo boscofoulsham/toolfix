@@ -94,7 +94,8 @@ def test_is_tool_request():
 def test_plain_answer_unchanged():
     resp = response("The answer is 4.")
     out = repair_response(request(), resp)
-    assert out.status == "unchanged" and out.response is resp and not out.empty and out.header() is None
+    assert out.status == "unchanged" and out.response is resp and not out.empty and out.header() == "unchanged"
+    assert repair_response({}, resp).header() is None
 
 
 def test_think_stripping_default_and_disabled():

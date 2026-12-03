@@ -60,9 +60,8 @@ class Outcome:
         return self.status in {"repaired", "normalised", "think-stripped"}
 
     def header(self) -> str | None:
-        if self.status in {"repaired", "normalised", "unparsed"}:
-            return self.status
-        return None
+        """Value for the ``x-toolfix`` response header (``None`` when skipped)."""
+        return None if self.status == "skipped" else self.status
 
 
 def is_tool_request(request: Any) -> bool:
