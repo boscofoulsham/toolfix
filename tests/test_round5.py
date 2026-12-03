@@ -396,7 +396,7 @@ def test_l2_a_large_request_body_does_not_stall_other_requests():
     )
     assert "fake upstream on" in upstream.stdout.readline()
     port = free_port()
-    proc = _serve(f"http://127.0.0.1:{up_port}", port, "--quiet")
+    proc = _serve(f"http://127.0.0.1:{up_port}", port)
     messages = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}] * 330_000
     body = json.dumps({"model": "hermes", "messages": messages, "tools": TOOLS}).encode()
     assert len(body) > 20_000_000
@@ -433,14 +433,15 @@ def test_l2_a_large_request_body_does_not_stall_other_requests():
             if max(latencies) < 0.3:
                 break
         stats = httpx.get(f"http://127.0.0.1:{port}/toolfix/stats").json()
-        assert stats["offloaded_requests"] == len(worst)  # every 20 MB request was decoded in a worker
-        assert min(worst) < 0.3, f"max latency per run: {[round(w * 1000) for w in worst]} ms"
     finally:
         proc.send_signal(signal.SIGINT)
         _, err = proc.communicate(timeout=30)
         upstream.kill()
         upstream.wait()
-    assert proc.returncode == 0 and "Traceback" not in err
+    assert proc.returncode == 0 and "Traceback" not in err, err
+    # every 20 MB request was decoded in a worker
+    assert stats["offloaded_requests"] == len(worst), err
+    assert min(worst) < 0.3, f"max latency per run: {[round(w * 1000) for w in worst]} ms"
 
 
 # -- L3: fence-dense replies are the slow case, and still linear -----------------
@@ -453,9 +454,9 @@ def test_l3_replies_made_of_code_fences_take_linear_time(unit):
         content = unit * int(megabytes * 1_000_000 / len(unit)) + HERMES
         times = []
         for _ in range(2):
-            t = time.perf_counter()
+            t = time.process_time()  # CPU time: a busy machine does not skew the ratio
             run(content)
-            times.append(time.perf_counter() - t)
+            times.append(time.process_time() - t)
         return min(times)
 
     # three times the input: about 3x the time if linear, 9x if quadratic

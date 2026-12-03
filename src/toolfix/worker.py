@@ -589,6 +589,8 @@ class Offload:
         self.recycled = 0
         #: failed worker starts
         self.start_failures = 0
+        #: workers that died during a job
+        self.deaths = 0
 
     @property
     def busy(self) -> int:
@@ -724,6 +726,8 @@ class Offload:
             self._retire(worker, kill=True)
             if self._closed:
                 raise WorkerError("toolfix is shutting down") from None
+            self.deaths += 1
+            self.log(f"worker process {worker.pid} stopped during a job; doing that job in a thread")
             return await asyncio.to_thread(func, arg)
         if status != "ok" or size >= self.recycle_bytes:
             # A large job leaves the worker holding the memory it needed, and

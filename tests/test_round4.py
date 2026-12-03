@@ -294,11 +294,11 @@ def test_one_megabyte_of_pathological_input_takes_under_a_second(name):
     content = PATHOLOGICAL[name]
     assert len(content) >= MB
     best = float("inf")
-    for _ in range(3):  # the best of three runs: this tests complexity, not machine noise
-        t = time.perf_counter()
+    for _ in range(3):  # the best of three runs, in CPU time: this tests complexity, not machine noise
+        t = time.process_time()
         for finish in ("stop", "length"):
             run(content, finish, opts=Options(reasoning="lone-close"))
-        best = min(best, (time.perf_counter() - t) / 2)
+        best = min(best, (time.process_time() - t) / 2)
     assert best < 1.0, f"{name}: {best:.2f}s"
 
 
@@ -524,8 +524,10 @@ def test_offload_survives_a_dead_worker():
     request = {"model": "m", "messages": [], "tools": TOOLS}
     raw = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}).encode()
 
+    lines: list[str] = []
+
     async def go():
-        offload = Offload(threshold=0, workers=1)
+        offload = Offload(threshold=0, workers=1, log=lines.append)
         try:
             first = await offload.run(ReplyJob(request, raw, False, Options()))
             assert first.worker_pid != os.getpid()  # never kill the test run itself
@@ -539,6 +541,7 @@ def test_offload_survives_a_dead_worker():
 
     first, second, third = asyncio.run(go())
     assert first.worker_pid != os.getpid()
+    assert lines == [f"worker process {first.worker_pid} stopped during a job; doing that job in a thread"] or not lines
     assert second.parsed and third.parsed
     assert third.worker_pid not in (os.getpid(), first.worker_pid)
 
