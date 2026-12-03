@@ -287,6 +287,16 @@ class _Handler(BaseHTTPRequestHandler):
             body = gzip.compress(json.dumps(completion(model, SCENARIOS["hermes"]["message"])).encode())
             self._send(200, body, extra={"content-encoding": "gzip"})
             return
+        if model == "qwen-xml-crlf":
+            # raw bytes with JSON-escaped CRLF line endings, as a server would send them
+            body = (
+                b'{"id":"chatcmpl-crlf","object":"chat.completion","created":1,"model":"qwen-xml-crlf",'
+                b'"choices":[{"index":0,"message":{"role":"assistant","content":"I\'ll run it.\\r\\n'
+                b"<tool_call>\\r\\n<function=run_command>\\r\\n<parameter=command>\\r\\ndir\\r\\n"
+                b'</parameter>\\r\\n</function>\\r\\n</tool_call>"},"finish_reason":"stop"}]}'
+            )
+            self._send(200, body)
+            return
         if model == "plain-compact":
             # compact separators and \u escapes: only a byte-for-byte relay keeps them
             msg = {"role": "assistant", "content": "Caf\u00e9 is spelled with an accent."}

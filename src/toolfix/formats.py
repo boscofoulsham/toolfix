@@ -269,36 +269,90 @@ def inline_code_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+_LIST_ITEM = re.compile(r"^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
+
+
+def indented_code_spans(text: str, fences: list[Fence]) -> list[tuple[int, int]]:
+    """Return CommonMark indented code blocks (4+ spaces or a tab) outside fences.
+
+    A block starts after a blank line (or at the start of the text) and not
+    as the continuation of a list item; it runs over following indented and
+    blank lines (https://spec.commonmark.org/0.31.2/#indented-code-blocks).
+    """
+    fence_starts = [f.start for f in fences]
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    prev_blank = True
+    in_list = False
+    block_start = -1
+    block_end = -1
+    for line in text.split("\n"):
+        start, end = pos, pos + len(line)
+        pos = end + 1
+        k = bisect.bisect_right(fence_starts, start) - 1
+        if k >= 0 and fences[k].start <= start < fences[k].end:
+            if block_start != -1:
+                spans.append((block_start, block_end))
+                block_start = -1
+            prev_blank, in_list = False, False
+            continue
+        if not line.strip():
+            prev_blank = True
+            continue
+        indented = line.startswith(("    ", "\t"))
+        if indented and block_start != -1:
+            block_end = end
+        elif indented and prev_blank and not in_list:
+            block_start, block_end = start, end
+        else:
+            if block_start != -1:
+                spans.append((block_start, block_end))
+                block_start = -1
+            if not indented:
+                in_list = bool(_LIST_ITEM.match(line))
+        prev_blank = False
+    if block_start != -1:
+        spans.append((block_start, block_end))
+    return spans
+
+
 def _inside(spans: list[tuple[int, int]], starts: list[int], pos: int) -> bool:
     k = bisect.bisect_right(starts, pos) - 1
     return k >= 0 and spans[k][0] < pos < spans[k][1]
 
 
 #: Text that never appears in a model's leading reasoning-only prefix but does
-#: appear in code, explanations and tool calls. Its presence before a stray
+#: appear in code, explanations and tool calls. Its presence before a lone
 #: </think> means the </think> is not a reasoning terminator.
-_NOT_REASONING = re.compile(r"`|<tool_call|<function=|\[TOOL_CALLS\]|<\||<｜|<start_function_call>")
+_NOT_REASONING = re.compile(r"`|<tool_call|<function=|\[TOOL_CALLS\]|<\||<｜|<start_function_call>|^\s*[\[{]")
+
+#: Reasoning modes. "leading" (default) follows vLLM's qwen3 reasoning parser
+#: at v0.11.0, which needs both tags:
+#: https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/reasoning/qwen3_reasoning_parser.py
+#: "lone-close" adds DeepSeek-R1 behaviour, where the chat template puts
+#: <think> in the prompt so the output starts with reasoning and only has the
+#: closing tag; vLLM's deepseek_r1 parser handles that case:
+#: https://github.com/vllm-project/vllm/blob/main/vllm/reasoning/deepseek_r1_reasoning_parser.py
+#: https://github.com/vllm-project/vllm/blob/main/vllm/reasoning/basic_parsers.py
+REASONING_MODES = ("leading", "lone-close")
 
 
-def find_think_regions(text: str) -> list[tuple[int, int, int, int]]:
+def find_think_regions(text: str, mode: str = "leading") -> list[tuple[int, int, int, int]]:
     """Return the leading reasoning block as ``(start, end, inner_start, inner_end)``.
 
     Reasoning models put their reasoning first, before any answer, so only a
-    block at the very start of ``content`` counts (vLLM's qwen3 and
-    deepseek_r1 reasoning parsers split on the same tokens:
-    https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/reasoning/qwen3_reasoning_parser.py
-    https://github.com/vllm-project/vllm/blob/main/vllm/reasoning/deepseek_r1_reasoning_parser.py):
+    block at the very start of ``content`` counts:
 
     * ``<think>...</think>`` starting the reply (Qwen3, QwQ, DeepSeek-R1);
     * an unclosed leading ``<think>`` (the whole reply is reasoning);
-    * a ``</think>`` with no opening tag, when the template put ``<think>`` in
-      the prompt (DeepSeek-R1) - only if nothing before it looks like code,
-      a code span or tool-call markup;
     * Gemma 4's leading ``<|channel>thought ... <channel|>`` block
-      (https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4).
+      (https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4);
+    * only with ``mode="lone-close"``: a ``</think>`` with no opening tag,
+      when nothing before it looks like code, JSON or tool-call markup.
 
     ``<think>`` anywhere else (code, inline code, tool arguments, prose) is
-    left alone.
+    left alone. Callers must also discard a region whose closing tag falls
+    inside a parsed tool call (see ``repair._search``).
     """
     lead = len(text) - len(text.lstrip())
     if text.startswith("<think>", lead):
@@ -313,9 +367,10 @@ def find_think_regions(text: str) -> list[tuple[int, int, int, int]]:
         if close == -1:
             return [(lead, len(text), inner, len(text))]
         return [(lead, close + len("<channel|>"), inner, close)]
-    close = text.find("</think>")
-    if close != -1 and "<think>" not in text[:close] and not _NOT_REASONING.search(text, 0, close):
-        return [(0, close + len("</think>"), 0, close)]
+    if mode == "lone-close":
+        close = text.find("</think>")
+        if close != -1 and "<think>" not in text[:close] and not _NOT_REASONING.search(text[:close]):
+            return [(0, close + len("</think>"), 0, close)]
     return []
 
 
@@ -481,8 +536,12 @@ def extract_harmony(text: str, ctx: Context) -> Extraction:
 
 _GEMMA_START = re.compile(r"<\|tool_call>|<start_function_call>")
 # Some Gemma 4 checkpoints end a call with <turn|> instead of <tool_call|>
-# (vLLM gemma4_utils.py accepts both).
-_GEMMA_END = re.compile(r"<tool_call\|>|<end_function_call>|<turn\|>")
+# (vLLM gemma4_utils.py accepts both:
+# https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/gemma4_utils.py).
+# Google's own example output follows <tool_call|> with <|tool_response>, which
+# is also a stop sequence, so it ends a call too
+# (https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4).
+_GEMMA_END = re.compile(r"<tool_call\|>|<end_function_call>|<turn\|>|<\|tool_response>")
 _GEMMA_HEAD = re.compile(r"\s*call:\s*(" + NAME_CHARS + r")\s*")
 _GEMMA_STRING = re.compile(r"<\|\"\|>(.*?)<\|\"\|>|<escape>(.*?)<escape>", re.DOTALL)
 
@@ -649,10 +708,17 @@ def _skip_ws(text: str, i: int, limit: int | None = None) -> int:
 
 
 def _xml_value(raw: str, prop: Any, repairs: list[str]) -> Any:
-    if raw.startswith("\n"):
-        raw = raw[1:]
-    if raw.endswith("\n"):
-        raw = raw[:-1]
+    # The format's own trimming rule (vLLM): one leading and one trailing line
+    # break. CRLF and lone CR count as one line break; line breaks inside the
+    # value are kept exactly.
+    for nl in ("\r\n", "\n", "\r"):
+        if raw.startswith(nl):
+            raw = raw[len(nl) :]
+            break
+    for nl in ("\r\n", "\n", "\r"):
+        if raw.endswith(nl):
+            raw = raw[: -len(nl)]
+            break
     t = prop.get("type") if isinstance(prop, dict) else None
     types = [t] if isinstance(t, str) else [x for x in t if isinstance(x, str)] if isinstance(t, list) else []
     if not types or "string" in types:
@@ -999,7 +1065,7 @@ def extract_fenced(text: str, ctx: Context) -> Extraction:
 # is one such object, a list of them, or several separated by ';'.
 # ---------------------------------------------------------------------------
 
-_WHOLE_FENCE = re.compile(r"^```[A-Za-z_]*[ \t]*\n(.*?)\n?```$", re.DOTALL)
+_WHOLE_FENCE = re.compile(r"^```[A-Za-z_]*[ \t]*\r?\n(.*?)\r?\n?```$", re.DOTALL)
 _TRAILING_TOKENS = re.compile(r"(?:\s*(?:<\|eom_id\|>|<\|eot_id\|>|</tool_call>|<\|python_end\|>))+\s*$")
 _LEADING_TOKENS = re.compile(r"^\s*(?:<\|python_tag\|>|<\|python_start\|>|<tool_call>)\s*")
 
@@ -1123,10 +1189,20 @@ TAGGED = (
 WHOLE = (extract_fenced, extract_bare_json, extract_pythonic)
 
 
+# End-of-turn / end-of-call tokens that may leak next to a call. <|tool_response>
+# follows a Gemma 4 call in Google's own example and is a stop sequence
+# (https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4).
 _END_TOKENS = re.compile(
-    r"<\|im_end\|>|<\|endoftext\|>|</s>|<\|eot_id\|>|<\|eom_id\|>|<\|end\|>|<\|return\|>|<\|call\|>"
-    r"|<end_of_turn>|<turn\|>|<｜end▁of▁sentence｜>"
+    r"<\|im_end\|>|<\|endoftext\|>|</s>|<\|eot_id\|>|<\|eom_id\|>|<eom_id>|<eot_id>|<\|end\|>|<\|return\|>"
+    r"|<\|call\|>|<end_of_turn>|<turn\|>|<\|tool_response>|<｜end▁of▁sentence｜>"
 )
+
+
+def strip_end_tokens(text: str) -> str:
+    """Remove leaked end-of-turn tokens from prose left after a repair."""
+    return _END_TOKENS.sub("", text)
+
+
 _SENTENCE_END = ".!?:。：！？"
 
 
@@ -1143,8 +1219,16 @@ def _filter_code(text: str, ex: Extraction) -> Extraction:
     code_spans = inline_code_spans(mask(text, call_spans))
     code_starts = [a for a, _ in code_spans]
 
+    # Indented code blocks: a call's own lines never decide this (masked out),
+    # only the line its markup starts on.
+    indented = indented_code_spans(text, fences)
+    indented_starts = [a for a, _ in indented]
+
     def in_code(pos: int) -> bool:
         if _inside(code_spans, code_starts, pos):
+            return True
+        k = bisect.bisect_right(indented_starts, pos) - 1
+        if k >= 0 and indented[k][0] <= pos <= indented[k][1]:
             return True
         k = bisect.bisect_right(fence_starts, pos) - 1
         return k >= 0 and fences[k].start <= pos < fences[k].end
@@ -1168,7 +1252,7 @@ def _starts_cleanly(text: str, pos: int, ex: Extraction, window: int | None = No
     ``window`` bounds the look-back (used for failures, to stay linear).
     """
     lo = 0 if window is None else max(0, pos - window)
-    before = _clean(text[lo:pos], ex).rstrip(" \t")
+    before = _clean(text[lo:pos], ex).rstrip(" \t\r")
     return not before.strip() or before[-1] == "\n" or before[-1] in _SENTENCE_END
 
 

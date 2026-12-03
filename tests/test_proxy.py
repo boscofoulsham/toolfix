@@ -458,3 +458,20 @@ def test_unchanged_response_is_byte_identical(proxy, fake):
     direct = httpx.post(fake.url + "/v1/chat/completions", json=body).content
     via = httpx.post(proxy.url + "/v1/chat/completions", json=body)
     assert via.headers["x-toolfix"] == "unparsed" and via.content == direct
+
+
+def test_crlf_through_the_proxy_raw_bytes(proxy, fake):
+    # review 2 H3: the proxy path, upstream bytes carry \r\n escapes
+    raw = httpx.post(fake.url + "/v1/chat/completions", json={"model": "qwen-xml-crlf"}).content
+    assert b"\\r\\n<tool_call>" in raw
+    c = client(proxy).chat.completions.create(model="qwen-xml-crlf", messages=MESSAGES, tools=TOOLS)
+    assert c.choices[0].message.content == "I'll run it."
+    assert json.loads(c.choices[0].message.tool_calls[0].function.arguments) == {"command": "dir"}
+    stream = client(proxy).chat.completions.create(model="qwen-xml-crlf", messages=MESSAGES, tools=TOOLS, stream=True)
+    content, args = "", ""
+    for chunk in stream:
+        for ch in chunk.choices:
+            content += ch.delta.content or ""
+            for tc in ch.delta.tool_calls or []:
+                args += tc.function.arguments or ""
+    assert content == "I'll run it." and json.loads(args) == {"command": "dir"}

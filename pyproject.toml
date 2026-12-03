@@ -67,6 +67,8 @@ include = ["src/toolfix", "tests", "examples", "README.md", "LICENSE", "CHANGELO
 line-length = 120
 target-version = "py310"
 src = ["src", "tests"]
+# the round-2 reviewer's corpus is kept exactly as the reviewer wrote it
+extend-exclude = ["tests/corpus_reviewer.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]

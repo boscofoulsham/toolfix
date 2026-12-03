@@ -13,8 +13,11 @@ All notable changes to this project are documented here. The format follows [Kee
 - Conservative JSON repair and JSON-schema type coercion for arguments; anything ambiguous is left unchanged and marked `x-toolfix: unparsed`.
 - Think stripping, empty-reply retries, SSE re-emission for streaming clients (with `stream_options.include_usage`), `x-toolfix*` headers, one log line per request and `GET /toolfix/stats`.
 - Llama 3.1 `<function=NAME>{json}</function>` custom-tool calls, and Gemma 4 calls ending in `<turn|>`.
-- Conservative detection: markup inside code, quoted mid-sentence or followed by prose is never converted; fenced JSON only when it is the whole reply; tool definitions and JSON Schema arguments are never calls; whole-reply JSON is not converted when the request sets a JSON `response_format`. A labelled corpus (77 replies) guards this.
+- Conservative detection: markup inside code, quoted mid-sentence or followed by prose is never converted; fenced JSON only when it is the whole reply; tool definitions and JSON Schema arguments are never calls; whole-reply JSON is not converted when the request sets a JSON `response_format`. Labelled corpora guard this.
 - Only a leading reasoning block is stripped; `<think>` text in code, prose or tool arguments is kept.
 - Qwen3-Coder XML parsed by structure, so values may contain `<tool_call>`, `<function=...>` or `</parameter>` text.
 - Client disconnects cancel the upstream request; no shared cookie jar and no added default headers; bodies on any method are forwarded; unchanged non-streaming replies are passed back byte for byte; SSE keep-alive comments (`--keepalive`) while a streaming tool request is buffered; `usage` summed over retries; a number at the end of truncated JSON is never completed.
+- Tool calls are parsed on the raw reply before reasoning is decided; only a complete leading `<think>...</think>` is reasoning by default, and a lone `</think>` only with `--reasoning lone-close` (DeepSeek-R1 templates).
+- Indented (4-space or tab) Markdown code blocks count as code; CRLF/CR handled by every parser's trimming rules; Gemma 4 `<|tool_response>` after a call; leaked end-of-turn tokens removed from the remaining content.
+- Corpora: the round-2 reviewer's 105 replies and 30 more, 212 labelled replies in total.
 - `toolfix parse` for offline repair of saved responses (`-o` refuses to overwrite without `--force`) and `toolfix test` to check a model server directly.

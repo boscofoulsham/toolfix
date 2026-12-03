@@ -15,7 +15,16 @@ import string
 from dataclasses import dataclass, field
 from typing import Any
 
-from .formats import Call, Context, Extraction, extract, extract_tagged, find_think_regions, mask
+from .formats import (
+    Call,
+    Context,
+    Extraction,
+    extract,
+    extract_tagged,
+    find_think_regions,
+    mask,
+    strip_end_tokens,
+)
 from .jsonrepair import JSONRepairError, loads
 from .schema import ToolIndex, coerce, tools_from_request, validate
 
@@ -39,6 +48,9 @@ def make_call_id(fmt: str = "") -> str:
 @dataclass
 class Options:
     strip_think: bool = True
+    #: "leading" (a complete leading <think>...</think>) or "lone-close"
+    #: (also a lone leading </think>, DeepSeek-R1 style); see formats.REASONING_MODES
+    reasoning: str = "leading"
     #: leave the response alone if repaired arguments fail schema validation
     strict_schema: bool = False
 
@@ -102,13 +114,15 @@ def _cut(text: str, spans: list[tuple[int, int]]) -> str:
 
 
 def _tidy(text: str) -> str:
+    """Trim the prose left after cutting calls out; keeps the reply's line endings."""
+    newline = "\r\n" if "\r\n" in text else "\n"
     lines = [line.rstrip() for line in text.strip().splitlines()]
     tidy: list[str] = []
     for line in lines:
         if not line and tidy and not tidy[-1]:
             continue
         tidy.append(line)
-    return "\n".join(tidy)
+    return newline.join(tidy)
 
 
 def _finalise_args(call: Call, tools: ToolIndex, notes: list[str]) -> tuple[dict[str, Any], list[str]]:
@@ -214,24 +228,35 @@ def _repair_native(message: dict[str, Any], tools: ToolIndex, notes: list[str], 
     res.calls = len(calls)
 
 
-def _search(content: str, ctx: Context, regions: list[tuple[int, int, int, int]]) -> tuple[Extraction, bool]:
-    """Find calls outside reasoning; fall back to tagged calls inside it.
+Region = tuple[int, int, int, int]
 
-    Returns ``(extraction, found_inside_reasoning)``.
+
+def _search(content: str, ctx: Context, mode: str) -> tuple[Extraction, bool, list[Region]]:
+    """Find calls, then decide what (if anything) is leading reasoning.
+
+    Calls are parsed on the raw content first, so a ``</think>`` inside a
+    call's arguments can never be taken for the end of reasoning. Returns
+    ``(extraction, found_inside_reasoning, reasoning_regions)``.
     """
+    regions = find_think_regions(content, mode)
+    raw = extract(content, ctx)
+    if raw:
+        # A region whose closing tag lies inside a parsed call is not reasoning.
+        regions = [r for r in regions if not any(c.start <= r[3] < c.end for c in raw.calls)]
+        starts = [c.start for c in raw.calls] + [f.start for f in raw.failures]
+        if not any(a <= pos < b for pos in starts for a, b, _, _ in regions):
+            return raw, False, regions
     masked = mask(content, [(a, b) for a, b, _, _ in regions])
     ex = extract(masked, ctx)
-    if ex or not regions:
-        return ex, False
-    if masked.strip():
-        return ex, False
+    if ex or not regions or masked.strip():
+        return ex, False, regions
     # Nothing visible besides reasoning: a model sometimes emits its call
     # inside <think> and stops (vllm-project/vllm#39056). Only explicit tagged
     # formats are trusted there; bare JSON in reasoning is usually an example.
     _, _, inner_start, inner_end = regions[-1]
     outside = [(0, inner_start), (inner_end, len(content))]
     ex = extract_tagged(mask(content, outside), ctx)
-    return ex, bool(ex)
+    return ex, bool(ex), regions
 
 
 def _repair_choice(
@@ -257,7 +282,7 @@ def _repair_choice(
             choice["finish_reason"] = "tool_calls"
             res.status = "normalised"
         if content and opts.strip_think:
-            regions = find_think_regions(content)
+            regions = find_think_regions(content, opts.reasoning)
             if regions:
                 message["content"] = _tidy(_cut(content, [(a, b) for a, b, _, _ in regions])) or None
                 if res.status == "unchanged":
@@ -271,12 +296,12 @@ def _repair_choice(
         res.calls = 1
         return res
 
-    regions = find_think_regions(content) if content else []
+    regions: list[Region] = []
     ex = Extraction()
     in_reasoning = False
     reasoning_field = None
     if content:
-        ex, in_reasoning = _search(content, ctx, regions)
+        ex, in_reasoning, regions = _search(content, ctx, opts.reasoning)
     visible = mask(content, [(a, b) for a, b, _, _ in regions]) if content else ""
     if not ex and not visible.strip():
         # vLLM's reasoning parser may move a tool call into the separate
@@ -327,7 +352,8 @@ def _repair_choice(
         new_content = _cut(content, spans) if content else ""
         for clean in ex.cleanups:
             new_content = clean(new_content)
-        message["content"] = _tidy(new_content) or None
+        # End-of-turn tokens that leaked next to the calls (<|im_end|>, <|eom_id|>...)
+        message["content"] = _tidy(strip_end_tokens(new_content)) or None
         if api_style == "functions":
             message["function_call"] = tool_calls[0]["function"]
             choice["finish_reason"] = "function_call"

@@ -54,6 +54,15 @@ ORDINARY: list[str] = [
 ORDINARY_WITH_REASONING: list[tuple[str, str]] = [
     ("<think>\nThe user wants the test count.\n</think>\n\nAll 42 tests pass.", "All 42 tests pass."),
     (
+        "<think>The user asks about the loop.</think>\n\nThe loop stops one item early; use `range(len(items))`.",
+        "The loop stops one item early; use `range(len(items))`.",
+    ),
+]
+
+#: DeepSeek-R1 style (template puts <think> in the prompt): only stripped with
+#: Options(reasoning="lone-close"); left untouched by default.
+LONE_CLOSE_REASONING: list[tuple[str, str]] = [
+    (
         "The user asks about the loop.</think>\n\nThe loop stops one item early; use `range(len(items))`.",
         "The loop stops one item early; use `range(len(items))`.",
     ),

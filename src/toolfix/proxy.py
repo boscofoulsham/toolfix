@@ -53,6 +53,7 @@ class ProxyConfig:
     upstream: str
     retries: int = 1
     strip_think: bool = True
+    reasoning: str = "leading"
     strict_schema: bool = False
     log_content: bool = False
     quiet: bool = False
@@ -165,7 +166,9 @@ class ToolfixApp:
         self.stats = Stats()
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
-        self.options = Options(strip_think=config.strip_think, strict_schema=config.strict_schema)
+        self.options = Options(
+            strip_think=config.strip_think, strict_schema=config.strict_schema, reasoning=config.reasoning
+        )
 
     # -- plumbing --------------------------------------------------------------
     def _log(self, line: str) -> None:

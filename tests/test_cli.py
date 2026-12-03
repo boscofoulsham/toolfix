@@ -141,7 +141,8 @@ def test_parse_strict_and_no_strip_think(tmp_path, capsys):
 
 def test_parse_bad_inputs(tmp_path, capsys):
     tools = write(tmp_path, "tools.json", TOOLS)
-    assert main(["parse", write(tmp_path, "r.json", [1, 2]), "--tools", tools]) == 2
+    # JSON that is neither a completion nor a message is the raw model output (review 2 L4)
+    assert main(["parse", write(tmp_path, "r.json", [1, 2]), "--tools", tools]) == 0
     assert main(["parse", write(tmp_path, "r2.json", "{}"), "--tools", write(tmp_path, "t.json", {"x": 1})]) == 2
     assert main(["parse", write(tmp_path, "r3.json", "{}"), "--tools", write(tmp_path, "t2.json", [])]) == 2
     assert main(["parse", write(tmp_path, "r4.json", "{}"), "--tools", str(tmp_path / "nope.json")]) == 2
@@ -150,7 +151,7 @@ def test_parse_bad_inputs(tmp_path, capsys):
     assert main(["parse", str(binary), "--tools", tools]) == 2
     assert main(["parse", write(tmp_path, "r5.txt", "hi"), "--tools", str(binary)]) == 2
     err = capsys.readouterr().err
-    assert "Traceback" not in err and err.count("toolfix: error:") == 6
+    assert "Traceback" not in err and err.count("toolfix: error:") == 5
 
 
 # -- test command (against the fake upstream) -------------------------------------
@@ -303,3 +304,39 @@ def test_serve_port_zero_prints_the_real_port(fake):
         proc.send_signal(signal.SIGINT)
         proc.communicate(timeout=15)
     assert proc.returncode == 0
+
+
+# -- review round 2 regressions ------------------------------------------------
+
+
+def test_parse_raw_text_that_is_json(tmp_path, capsys):
+    # review 2 L4: a saved Llama bare-JSON reply
+    tools = write(tmp_path, "tools.json", TOOLS)
+    raw = write(tmp_path, "plainbare.txt", '{"name": "read_file", "parameters": {"path": "a.py"}}\n')
+    assert main(["parse", raw, "--tools", tools]) == 0
+    assert 'tool_calls[0]: read_file {"path": "a.py"}' in capsys.readouterr().out
+
+
+def test_parse_reads_bytes_so_crlf_reaches_the_parser(tmp_path, capsys):
+    # review 2 H3: text-mode reading turned CRLF into LF and hid the bug
+    tools = write(tmp_path, "tools.json", TOOLS)
+    raw = tmp_path / "crlf.txt"
+    raw.write_bytes(
+        b"Two lines of prose.\r\nI'll run it.\r\n<tool_call>\r\n<function=run_command>\r\n<parameter=command>\r\ndir\r\n"
+        b"</parameter>\r\n</function>\r\n</tool_call>"
+    )
+    assert main(["parse", str(raw), "--tools", tools, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    msg = data["response"]["choices"][0]["message"]
+    assert msg["content"] == "Two lines of prose.\r\nI'll run it."  # CRLF reached the parser
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"command": "dir"}
+
+
+def test_parse_reasoning_flag(tmp_path, capsys):
+    # review 2 M1: a lone </think> is only reasoning with --reasoning lone-close
+    tools = write(tmp_path, "tools.json", TOOLS)
+    raw = write(tmp_path, "r.txt", "The reasoning ends at the </think> tag, so the rest is the answer.")
+    assert main(["parse", raw, "--tools", tools]) == 0
+    assert "unchanged" in capsys.readouterr().out
+    assert main(["parse", raw, "--tools", tools, "--reasoning", "lone-close"]) == 0
+    assert "think-stripped" in capsys.readouterr().out

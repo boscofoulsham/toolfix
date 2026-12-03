@@ -68,7 +68,7 @@ x-toolfix: repaired  x-toolfix-format: qwen3_coder_xml
     "content": "I'll read the failing test first.",
     "tool_calls": [
       {
-        "id": "call_ubqcBf2nI4CxUwDsceHGk8fj",
+        "id": "call_DzFx3SWk2uvB7a79VxEtwKgN",
         "type": "function",
         "function": {
           "name": "read_file",
@@ -81,8 +81,8 @@ x-toolfix: repaired  x-toolfix-format: qwen3_coder_xml
 }
 
 proxy log (stderr):
-toolfix 0.1.0 listening on http://127.0.0.1:47200/v1 -> http://127.0.0.1:47250 (retries=1, strip-think=on)
-toolfix: 200 POST /v1/chat/completions model=qwen3-coder-xml stream=no repaired format=qwen3_coder_xml calls=1 retries=0 49ms
+toolfix 0.1.0 listening on http://127.0.0.1:47201/v1 -> http://127.0.0.1:47250 (retries=1, strip-think=on)
+toolfix: 200 POST /v1/chat/completions model=qwen3-coder-xml stream=no repaired format=qwen3_coder_xml calls=1 retries=0 45ms
 ```
 
 ## Quickstart
@@ -119,8 +119,9 @@ uvx toolfix test --upstream http://localhost:11434 --model qwen3-coder:30b
 
 ```text
 toolfix serve --upstream URL [--host 127.0.0.1] [--port 4000] [--retries 1]
-              [--no-strip-think] [--strict-schema] [--log-content]
-              [--timeout 600] [--quiet]
+              [--no-strip-think] [--reasoning leading|lone-close]
+              [--strict-schema] [--log-content] [--timeout 600]
+              [--keepalive 10] [--quiet]
 ```
 
 | Flag | Default | What it does |
@@ -129,7 +130,8 @@ toolfix serve --upstream URL [--host 127.0.0.1] [--port 4000] [--retries 1]
 | `--host` | `127.0.0.1` | Address to listen on. Anything other than localhost exposes your model server; toolfix has no auth of its own. |
 | `--port` | `4000` | Port to listen on (`0` picks a free one and prints it). |
 | `--retries N` | `1` | Resend the identical request up to N times when the reply is empty (no content and no tool call). |
-| `--no-strip-think` | off | Keep `<think>...</think>` reasoning in `content`. By default it is removed when the request has tools. |
+| `--no-strip-think` | off | Keep `<think>...</think>` reasoning in `content`. By default a leading reasoning block is removed when the request has tools. |
+| `--reasoning MODE` | `leading` | What counts as reasoning. `leading`: a complete `<think>...</think>` that starts the reply. `lone-close`: also leading text that ends in a lone `</think>`, for DeepSeek-R1-style templates that put `<think>` in the prompt. |
 | `--strict-schema` | off | If a recovered call's arguments fail the tool's JSON schema (missing required key, wrong type), leave the response untouched instead. |
 | `--log-content` | off | Also log model output before and after repair, plus repair notes. Off by default: toolfix never logs content otherwise. |
 | `--timeout SECONDS` | `600` | Upstream read timeout. Timeouts become HTTP 504, unreachable upstreams 502. Not applied to streaming tool requests while keep-alives are on (see below). |
@@ -149,11 +151,11 @@ Inspected responses carry headers (unless a keep-alive was already sent, see Lim
 ### `toolfix parse`
 
 ```text
-toolfix parse FILE --tools TOOLS.json [--json] [--no-strip-think] [--strict-schema]
-              [--finish-reason stop] [-o OUT.json [--force]]
+toolfix parse FILE --tools TOOLS.json [--json] [--no-strip-think] [--reasoning MODE]
+              [--strict-schema] [--finish-reason stop] [-o OUT.json [--force]]
 ```
 
-Repairs a saved response offline and prints before/after. `FILE` can be a full `chat.completion` JSON, a single message object, or a text file with the raw model output. `TOOLS.json` is a list of tools or a whole request body with `tools`/`functions`. `--json` prints the machine-readable result. `-o` also writes the repaired response; it refuses to overwrite an existing file unless you add `--force`. Nothing is sent anywhere.
+Repairs a saved response offline and prints before/after. `FILE` can be a full `chat.completion` JSON, a single message object, or a text file with the raw model output (anything else, including JSON such as a Llama bare-JSON reply, is taken as raw output). Files are read as bytes, so CRLF line endings reach the parser as the model wrote them. `TOOLS.json` is a list of tools or a whole request body with `tools`/`functions`. `--json` prints the machine-readable result. `-o` also writes the repaired response; it refuses to overwrite an existing file unless you add `--force`. Nothing is sent anywhere.
 
 ### `toolfix test`
 
@@ -200,20 +202,25 @@ A call is only accepted when its name matches a tool in the request (exactly, or
 
 toolfix would rather miss a call than run an example, because tools can be destructive (`run_command`). So it is deliberately conservative:
 
-- Markup inside inline code or any fenced code block is never a call. The one exception is a fenced JSON call that is the entire reply.
+- Markup inside inline code, a fenced code block, or an indented code block (CommonMark: after a blank line, every line indented by 4 spaces or a tab, not a list continuation) is never a call. The one exception is a fenced JSON call that is the entire reply.
 - A marker-based call must start the reply or a line, or follow a sentence end (`.`, `:`, `!`, `?`). Only whitespace or end-of-turn tokens may follow it. So `Qwen emits <tool_call>...</tool_call> and vLLM parses it` stays text.
 - Whole-reply JSON (`bare_json`, `fenced_json`, `pythonic`) must have exactly the call shape. OpenAI tool definitions (`{"type": "function", "function": ...}`), objects with a `description`, and arguments that are a JSON Schema (`{"type": "object", "properties": ...}`) are never calls. If the request sets `response_format` to JSON, whole-reply JSON is never converted.
-- Reasoning is only removed when it leads the reply (`<think>...</think>` at the start, or a `</think>` with nothing code-like before it, as vLLM's qwen3 and deepseek_r1 reasoning parsers treat it). `<think>` text in code, prose or tool arguments is left alone.
+- Tool calls are parsed on the raw reply first. Only then is a leading reasoning block removed from the prose that is left. By default that is a complete `<think>...</think>` starting the reply, which is what vLLM's qwen3 reasoning parser (v0.11.0) requires. A lone `</think>` is only treated as the end of reasoning with `--reasoning lone-close`, matching vLLM's deepseek_r1 parser for templates that put `<think>` in the prompt. Even then it is ignored if JSON, code or call markup comes before it. `<think>` text in code, prose or tool arguments is left alone.
 
-Measured on the labelled corpus in `tests/corpus.py` (77 invented replies; `tests/test_corpus.py` asserts these numbers):
+Measured on three labelled corpora of invented replies (212 in total), all asserted by `tests/test_corpus.py`:
+
+- `tests/corpus.py`: mine, 77 replies.
+- `tests/corpus_reviewer.py`: 105 replies written by the independent reviewer of round 2, in the style local models produce under Cline, Aider and OpenHands prompts. Copied as written.
+- `tests/corpus_round2.py`: 30 more of mine, covering several calls per reply, prose around calls, file writes whose arguments contain think tags, XML, JSON, regexes and fences, CRLF, and every format.
 
 | Set | Replies | Result |
 | --- | --- | --- |
-| Ordinary coding replies (code, configs, JSON, diffs, code that handles `tool_calls` or `<think>`) | 31 | 0 converted, 0 changed (2 with a leading `<think>` block: only that block removed) |
-| Replies that explain or show tool calls, JSON or tool definitions (fenced and unfenced, including an `rm -rf` example) | 21 | 0 converted, 0 changed |
-| Genuine calls written as text, across all formats | 25 | 25 recovered exactly (100%) |
+| Ordinary coding replies (code, configs, JSON, diffs, tables, CJK, CRLF, code that handles `tool_calls` or `<think>`) | 58 | 0 converted, 0 changed (4 start with a `<think>` block: only that block removed) |
+| Replies that explain or show tool calls, JSON or tool definitions (fenced, tilde, indented and inline code, quoted in prose, an `rm -rf` example) | 53 | 0 converted, 0 changed (1 starts with a `<think>` block: only that block removed) |
+| Genuine calls written as text, across all formats (several calls, prose around them, tricky file contents, CRLF) | 98 | 98 recovered with exactly the expected calls (100%). For the 73 cases that also specify the expected remaining prose, the prose is exact too. |
+| Documented limits (see Limits) | 5 | as documented: 4 converted, 1 left alone |
 
-The corpus is mine, built from the documented formats, so treat the recall figure as "the documented formats work", not as a measure on real model traffic.
+All of these replies were written from the documented formats (by me or by the reviewer), not captured from real models. Treat the recall figure as "the documented formats work", not as a measure on real model traffic.
 
 | `x-toolfix-format` | Looks like | Models | Source |
 | --- | --- | --- | --- |
@@ -226,7 +233,7 @@ The corpus is mine, built from the documented formats, so treat the recall figur
 | `pythonic` | whole reply is `[read_file(path='a.py')]` (parsed with `ast`, never evaluated) | Llama 3.2 1B/3B, Llama 4, ToolACE | [vLLM tool calling docs](https://docs.vllm.ai/en/stable/features/tool_calling.html) |
 | `deepseek` | `<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>...<｜tool▁sep｜>...` (V3/R1 and V3.1 layouts) | DeepSeek-V3-0324, R1-0528, V3.1 | vLLM `deepseek_v3`/`deepseek_v31` parsers and V3.1 template |
 | `harmony` | `<|channel|>commentary to=functions.NAME <|constrain|>json<|message|>{...}<|call|>` | gpt-oss | [OpenAI harmony guide](https://developers.openai.com/cookbook/articles/openai-harmony) |
-| `gemma` | `<|tool_call>call:NAME{key:<|"|>value<|"|>}<tool_call|>` (or ending `<turn|>`), FunctionGemma's `<start_function_call>` form | Gemma 4, FunctionGemma | [Gemma 4 prompt formatting](https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4) |
+| `gemma` | `<|tool_call>call:NAME{key:<|"|>value<|"|>}<tool_call|>`, optionally followed by `<|tool_response>`; also ending `<turn|>`; FunctionGemma's `<start_function_call>` form | Gemma 4, FunctionGemma | [Gemma 4 prompt formatting](https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4) (format, `<|tool_response>`); the `<turn|>` ending from vLLM's [`gemma4_utils.py`](https://github.com/vllm-project/vllm/blob/main/vllm/tool_parsers/gemma4_utils.py) |
 | `fenced_json` | a ```` ```json ```` or ```` ```tool_call ```` block holding `{"name": ..., "arguments": ...}`, when that block is the whole reply | models prompted with tools but no native format | no official source: a heuristic |
 
 A suffix `@reasoning` (for example `hermes@reasoning`) means the call was found inside `<think>` or the `reasoning_content`/`reasoning` field, with nothing else in the reply ([vllm-project/vllm#39056](https://github.com/vllm-project/vllm/issues/39056)). Only the tagged formats are trusted there.
@@ -253,7 +260,8 @@ Dependencies: `httpx` (async upstream client with streaming and timeouts) and `u
   - a whole reply that is exactly `{"name": <one of your tools>, "arguments": {...}}` is converted, because that is Llama's documented call format (set `response_format` to JSON when you want JSON back);
   - an unfenced example that ends the reply right after "like this:" looks exactly like a real call.
   If your agent exposes a shell or file-deleting tool, keep its own confirmation step on.
-- **Being conservative costs some real calls.** A call that is followed by more prose, starts mid-sentence, or sits inside a code block is left as text (unchanged, not guessed). A `</think>` with plain prose before it and no `<think>` is treated as the end of reasoning, as a DeepSeek-R1-style template would produce.
+- **Being conservative costs some real calls.** A call that is followed by more prose, starts mid-sentence, or sits inside a code block (including one indented by 4 spaces after a blank line) is left as text (unchanged, not guessed). With `--reasoning lone-close`, a `</think>` with plain prose before it and no `<think>` is treated as the end of reasoning; that is the price of handling DeepSeek-R1 templates, so it is opt-in.
+- **Line endings.** CRLF and CR count as one line break for each format's own trimming rule (for example the newline after `<parameter=...>`). Line breaks inside a value are kept exactly. Prose left around a call keeps its CRLF.
 - **Format edge cases.** In Qwen3-Coder XML, values are split by structure: a value that contains `</parameter>` directly followed by another `<parameter=`, or `</function>` directly followed by `</tool_call>`, is cut there. Gemma 4 booleans, arrays and nested objects are not documented by Google; they are parsed with the same lenient JSON reader, unconfirmed. Harmony is only recognised with its special tokens. The DeepSeek layouts come from vLLM's parsers and template, not DeepSeek's own documentation. DeepSeek V3.2/V4, Kimi K2, GLM and Granite formats are not supported.
 - **Server-side failures can't be repaired.** If the model server's own parser consumes the raw text and drops the call (for example [ollama/ollama#15315](https://github.com/ollama/ollama/issues/15315), where Ollama logs a parse error, drops the Gemma 4 call and the request can hang), the text never reaches toolfix, so there is nothing to repair. Any error the server does return is passed through.
 - **Only `/chat/completions` is inspected.** The Responses API, `/v1/completions` and Ollama's native `/api/chat` pass through untouched. Aider mostly edits through text formats rather than tool calls, so it gains little.

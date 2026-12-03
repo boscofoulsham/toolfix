@@ -294,3 +294,68 @@ def test_rm_rf_example_is_not_executed():
     )
     out = repair_response(request(), response(text))
     assert out.status == "unchanged"
+
+
+# -- review round 2 regressions ------------------------------------------------
+
+
+def test_think_text_in_bare_json_and_pythonic_arguments():
+    # review 2 H1: parse calls on the raw content before deciding about reasoning
+    for mode in ("leading", "lone-close"):
+        bare = '{"name": "write_file", "parameters": {"path": "s.py", "content": "ans = out.split(\\"</think>\\")[-1]\\n"}}'
+        out = repair_response(request(), response(bare), Options(reasoning=mode))
+        assert calls_of(out.response) == [
+            ("write_file", {"path": "s.py", "content": 'ans = out.split("</think>")[-1]\n'})
+        ]
+        py = "[write_file(path='s.py', content='ans = out.split(\"</think>\")[-1]\\n')]"
+        out = repair_response(request(), response(py), Options(reasoning=mode))
+        assert calls_of(out.response) == [
+            ("write_file", {"path": "s.py", "content": 'ans = out.split("</think>")[-1]\n'})
+        ]
+    out = repair_response(request(), response(bare), Options(strip_think=False))
+    assert out.status == "repaired"
+
+
+def test_lone_close_think_in_prose_is_kept_by_default():
+    # review 2 M1
+    text = "The reasoning ends at the </think> tag, so everything after it is the answer shown to the user."
+    resp = response(text)
+    out = repair_response(request(), resp)
+    assert out.status == "unchanged" and out.response is resp
+    out = repair_response(
+        request(), response("Reasoning here.</think>\n\nThe answer."), Options(reasoning="lone-close")
+    )
+    assert out.status == "think-stripped" and out.response["choices"][0]["message"]["content"] == "The answer."
+    # lone-close mode with a call after the reasoning
+    text = 'Need the file.</think>\n<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>'
+    out = repair_response(request(), response(text), Options(reasoning="lone-close"))
+    assert calls_of(out.response) == [("read_file", {"path": "a"})]
+    assert out.response["choices"][0]["message"]["content"] is None
+
+
+def test_end_of_turn_tokens_are_removed_from_remaining_content():
+    # review 2 L1
+    text = 'The fix is in. Running the tests:\n<tool_call>{"name": "run_command", "arguments": {"command": "pytest"}}</tool_call><|im_end|>'
+    out = repair_response(request(), response(text))
+    assert out.response["choices"][0]["message"]["content"] == "The fix is in. Running the tests:"
+    for tok in ("<|eom_id|>", "<|eot_id|>"):
+        out = repair_response(request(), response('<function=read_file>{"path": "go.mod"}</function>' + tok))
+        assert out.status == "repaired" and out.response["choices"][0]["message"]["content"] is None
+
+
+def test_crlf_prose_keeps_its_line_endings():
+    text = "Line one.\r\nLine two.\r\n<tool_call>\r\n<function=run_command>\r\n<parameter=command>\r\ndir\r\n</parameter>\r\n</function>\r\n</tool_call>"
+    out = repair_response(request(), response(text))
+    assert out.response["choices"][0]["message"]["content"] == "Line one.\r\nLine two."
+    assert calls_of(out.response) == [("run_command", {"command": "dir"})]
+
+
+def test_raw_first_parse_beats_a_think_close_inside_arguments():
+    # review 2 H1 design: calls are parsed on the raw content before reasoning
+    # is decided, so a </think> inside arguments never ends a reasoning block
+    text = (
+        "<think>\nI'll save the helper.\n"
+        '<tool_call>{"name": "write_file", "arguments": {"path": "s.py", "content": "a.split(\'</think>\')"}}</tool_call>'
+    )
+    out = repair_response(request(), response(text))
+    assert calls_of(out.response) == [("write_file", {"path": "s.py", "content": "a.split('</think>')"})]

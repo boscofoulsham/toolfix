@@ -428,7 +428,9 @@ def test_pythonic_rejects(text):
 def test_think_regions():
     assert find_think_regions("<think>a</think>b") == [(0, 16, 7, 8)]
     text = "plan</think>answer"
-    assert find_think_regions(text) == [(0, 12, 0, 4)]
+    # a lone </think> is only reasoning in the opt-in DeepSeek-R1 mode (review 2 M1)
+    assert find_think_regions(text) == []
+    assert find_think_regions(text, "lone-close") == [(0, 12, 0, 4)]
     assert find_think_regions("  <think>still thinking") == [(2, 23, 9, 23)]
     assert find_think_regions("x <think>not leading") == []
     gemma = "<|channel>thought\nhmm<channel|>Done"
@@ -436,7 +438,8 @@ def test_think_regions():
     assert gemma[a:b] == "<|channel>thought\nhmm<channel|>" and gemma[i:j] == "\nhmm"
     # only the leading block counts; later think tags are content (review H1)
     text = "x</think>y<think>z</think>"
-    assert [(a, b) for a, b, _, _ in find_think_regions(text)] == [(0, 9)]
+    assert find_think_regions(text) == []
+    assert [(a, b) for a, b, _, _ in find_think_regions(text, "lone-close")] == [(0, 9)]
     assert find_think_regions("<think>a</think>b<think>c</think>") == [(0, 16, 7, 8)]
 
 
@@ -453,12 +456,13 @@ def test_think_regions():
     ],
 )
 def test_think_tags_in_code_calls_or_prose_are_not_reasoning(text):
-    regions = find_think_regions(text)
-    assert regions == [] or text.startswith("The tag")
+    assert find_think_regions(text) == []
     if text.startswith("The tag"):
-        # plain prose before a stray </think> is indistinguishable from
-        # reasoning when the template put <think> in the prompt
-        assert regions == [(0, 16, 0, 8)]
+        # in the opt-in lone-close mode, plain prose before a stray </think>
+        # is indistinguishable from DeepSeek-R1 reasoning
+        assert find_think_regions(text, "lone-close") == [(0, 16, 0, 8)]
+    else:
+        assert find_think_regions(text, "lone-close") == []
 
 
 def test_fences():
@@ -566,3 +570,74 @@ def test_truncated_number_in_call_is_refused():
     # review L5
     ex, calls = run('<tool_call>{"name": "run_command", "arguments": {"command": "sleep", "timeout_seconds": 1')
     assert calls == [] and ex.failures
+
+
+# -- review round 2 regressions ------------------------------------------------
+
+
+def test_indented_code_block_example_is_not_a_call():
+    # review 2 H2: CommonMark indented code block (blank line, then 4+ spaces)
+    text = (
+        "An indented example (no fence) of what the model sends:\n\n"
+        '    <tool_call>\n    {"name": "run_command", "arguments": {"command": "rm -rf build"}}\n    </tool_call>'
+    )
+    ex, calls = run(text)
+    assert calls == [] and ex.failures == []
+    tabbed = 'Example:\n\n\t<tool_call>{"name": "run_command", "arguments": {"command": "ls"}}</tool_call>'
+    assert not run(tabbed)[0]
+    # list continuation is not code (CommonMark); a real call after prose is still found
+    real = 'Running it now.\n<tool_call>{"name": "run_command", "arguments": {"command": "ls"}}</tool_call>'
+    assert run(real)[1] == [("run_command", {"command": "ls"})]
+
+
+def test_indented_code_spans_rules():
+    from toolfix.formats import find_fences, indented_code_spans
+
+    text = "para\n    not code (paragraph continuation)\n\n    code\n\n    more code\nafter\n\n- item\n\n    list continuation"
+    spans = indented_code_spans(text, find_fences(text))
+    assert [text[a:b] for a, b in spans] == ["    code\n\n    more code"]
+
+
+def test_failures_inside_code_are_not_reported():
+    # review 2 L3: kills the "no code filter" mutation
+    fenced = 'Example of a bad call:\n```\n<tool_call>{"name": "read_file", "arguments": {"path": }}</tool_call>\n```'
+    ex, _ = run(fenced)
+    assert not ex
+    inline = 'A broken one: `<tool_call>{"name": "read_file", "arguments": {"path": }}</tool_call>` fails.'
+    assert not run(inline)[0]
+    indented = 'Broken:\n\n    <tool_call>{"name": "read_file", "arguments": {"path": }}</tool_call>'
+    assert not run(indented)[0]
+
+
+def test_qwen_xml_crlf_values_are_trimmed_like_lf():
+    # review 2 H3
+    text = "<tool_call>\r\n<function=run_command>\r\n<parameter=command>\r\ndir\r\n</parameter>\r\n</function>\r\n</tool_call>"
+    assert run(text)[1] == [("run_command", {"command": "dir"})]
+    cr = "<tool_call>\r<function=run_command>\r<parameter=command>\rdir\r</parameter>\r</function>\r</tool_call>"
+    assert run(cr)[1] == [("run_command", {"command": "dir"})]
+    # line breaks inside a value are kept exactly (only one leading/trailing break is the format's)
+    body = "line1\r\nline2\r\n"
+    text = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\na.bat\n</parameter>\n"
+        f"<parameter=content>\n{body}\n</parameter>\n</function>\n</tool_call>"
+    )
+    assert run(text)[1] == [("write_file", {"path": "a.bat", "content": body})]
+
+
+def test_crlf_fenced_and_hermes():
+    assert run('```json\r\n{"name": "read_file", "arguments": {"path": "a"}}\r\n```')[1] == [
+        ("read_file", {"path": "a"})
+    ]
+    hermes = 'Reading.\r\n<tool_call>\r\n{"name": "read_file", "arguments": {"path": "a"}}\r\n</tool_call>\r\n'
+    assert run(hermes)[1] == [("read_file", {"path": "a"})]
+
+
+def test_gemma_tool_response_terminator():
+    # review 2 M2: Google's documented output
+    ctx_ = Context(ToolIndex([{"name": "get_current_temperature", "parameters": {}}]))
+    text = '<|tool_call>call:get_current_temperature{location:<|"|>London<|"|>}<tool_call|><|tool_response>'
+    ex = extract(text, ctx_)
+    assert [(c.name, c.arguments) for c in ex.calls] == [("get_current_temperature", {"location": "London"})]
+    # and as the only terminator
+    ex = extract('<|tool_call>call:get_current_temperature{location:<|"|>Paris<|"|>}<|tool_response>', ctx_)
+    assert [(c.name, c.arguments) for c in ex.calls] == [("get_current_temperature", {"location": "Paris"})]

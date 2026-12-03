@@ -38,6 +38,17 @@ def _add_version(p: argparse.ArgumentParser) -> None:
     p.add_argument("--version", action="version", version=f"toolfix {__version__}")
 
 
+def _add_reasoning(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--reasoning",
+        choices=["leading", "lone-close"],
+        default="leading",
+        help="what counts as reasoning: 'leading' = a complete <think>...</think> at the start (default); "
+        "'lone-close' also treats leading text ending in a lone </think> as reasoning (DeepSeek-R1 "
+        "templates that put <think> in the prompt)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="toolfix",
@@ -66,6 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--retries", type=int, default=1, help="retries when the model returns an empty reply (default: 1)"
     )
     serve.add_argument("--no-strip-think", action="store_true", help="keep <think>...</think> reasoning in content")
+    _add_reasoning(serve)
     serve.add_argument(
         "--strict-schema",
         action="store_true",
@@ -101,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parse.add_argument("--json", action="store_true", help="print the repaired response as JSON")
     parse.add_argument("--no-strip-think", action="store_true", help="keep <think>...</think> reasoning")
+    _add_reasoning(parse)
     parse.add_argument("--strict-schema", action="store_true", help="refuse calls whose arguments fail the schema")
     parse.add_argument("-o", "--output", help="also write the repaired response JSON to this file")
     parse.add_argument("--force", action="store_true", help="allow --output to overwrite an existing file")
@@ -141,13 +154,18 @@ def _check_upstream(url: str) -> str:
     return url.rstrip("/")
 
 
-def _read_json_file(path: str, what: str) -> Any:
+def _read_text(path: str, what: str) -> str:
+    """Read a file as UTF-8 in binary mode, so CRLF and CR reach the parser unchanged."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        return Path(path).read_bytes().decode("utf-8")
     except FileNotFoundError:
         raise UsageError(f"{what} file not found: {path}") from None
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"cannot read {what} file {path}: {exc}") from None
+
+
+def _read_json_file(path: str, what: str) -> Any:
+    text = _read_text(path, what)
     try:
         return json.loads(text)
     except (ValueError, RecursionError) as exc:
@@ -170,24 +188,23 @@ def _load_tools(path: str) -> dict[str, Any]:
 
 
 def _load_response(path: str, finish_reason: str) -> dict[str, Any]:
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise UsageError(f"response file not found: {path}") from None
-    except (OSError, UnicodeDecodeError) as exc:
-        raise UsageError(f"cannot read response file {path}: {exc}") from None
+    """Load a chat.completion, a message object, or raw model output.
+
+    Anything that is not a completion or a message is treated as the raw
+    text the model produced, including text that happens to be JSON (a Llama
+    bare-JSON reply, for example).
+    """
+    text = _read_text(path, "response")
     try:
         data = json.loads(text)
     except (ValueError, RecursionError):
-        data = text  # raw model output
+        data = None
     if isinstance(data, dict) and isinstance(data.get("choices"), list):
         return data
     if isinstance(data, dict) and "content" in data and "role" in data:
         message = data
-    elif isinstance(data, str):
-        message = {"role": "assistant", "content": data}
     else:
-        raise UsageError(f"{path}: expected a chat.completion object, a message object or raw text")
+        message = {"role": "assistant", "content": text}
     return {
         "object": "chat.completion",
         "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
@@ -255,7 +272,9 @@ def cmd_parse(args: argparse.Namespace) -> int:
     if out_path and out_path.exists() and not args.force:
         raise UsageError(f"{out_path} already exists; pass --force to overwrite it")
     outcome = repair_response(
-        request, response, Options(strip_think=not args.no_strip_think, strict_schema=args.strict_schema)
+        request,
+        response,
+        Options(strip_think=not args.no_strip_think, strict_schema=args.strict_schema, reasoning=args.reasoning),
     )
     if args.json:
         print(
@@ -424,6 +443,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         upstream=upstream,
         retries=args.retries,
         strip_think=not args.no_strip_think,
+        reasoning=args.reasoning,
         strict_schema=args.strict_schema,
         log_content=args.log_content,
         quiet=args.quiet,
