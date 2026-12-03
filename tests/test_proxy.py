@@ -503,3 +503,11 @@ def test_lone_surrogate_in_upstream_reply(proxy, model):
             assert events[-1] == "[DONE]"
         else:
             r.json()
+
+
+def test_log_line_is_written_before_the_response_completes(proxy):
+    # review 3 N5: no waiting needed, the line exists once the client has the reply
+    client(proxy).chat.completions.create(model="hermes", messages=MESSAGES, tools=TOOLS)
+    assert "model=hermes stream=no repaired" in proxy.log.getvalue()
+    httpx.get(proxy.url + "/v1/models")
+    assert "GET /v1/models passthrough" in proxy.log.getvalue()

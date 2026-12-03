@@ -685,7 +685,7 @@ def test_python_tag_arguments_are_verbatim():
         '<|python_tag|>{"name": "write_file", "parameters": {"path": "clean.py", "content": '
         '"def clean(s):\\n    return s.replace(\\"<|eot_id|>\\", \\"\\").replace(\\"<|python_tag|>\\", \\"\\")\\n"}}<|eom_id|>'
     )
-    ex, calls = run(text)
+    _, calls = run(text)
     assert calls == [
         (
             "write_file",
@@ -735,3 +735,11 @@ def test_code_regions_match_commonmark_spec_examples():
     }
     for text, expected in cases.items():
         assert [text[a:b] for a, b in code_regions(text)] == expected, text
+
+
+def test_unclosed_fence_runs_to_the_end_of_the_reply():
+    # CommonMark: an unclosed fence is code to the end of the document; only
+    # the code check (not the position rules) can catch this one
+    text = 'Example:\n```\n<tool_call>{"name": "run_command", "arguments": {"command": "rm -rf build/"}}</tool_call>'
+    ex, calls = run(text)
+    assert calls == [] and ex.failures == []

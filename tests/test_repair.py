@@ -410,3 +410,11 @@ def test_lone_surrogates_do_not_break_serialisation():
     body = dump_json(out.response)
     assert json.loads(body)["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "write_file"
     encode_events(completion_to_chunks(out.response))  # must not raise
+
+
+def test_whitespace_around_prose_is_kept():
+    # minimal edit: leading indentation and blank lines before the prose stay
+    prose = "\n\n  Indented note.\n\n    code-ish line\n\nReading it."
+    text = prose + '\n<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>\n'
+    out = repair_response(request(), response(text))
+    assert out.response["choices"][0]["message"]["content"] == prose

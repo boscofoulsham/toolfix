@@ -326,21 +326,28 @@ class ToolfixApp:
         upstream breaks off mid-body, the response is left incomplete so the
         server closes the connection and the client sees a truncated body.
         """
+        pending = b""
         try:
             out_headers = _filter_headers(resp.headers.raw, set())
             raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in out_headers]
             await send({"type": "http.response.start", "status": resp.status_code, "headers": raw_headers})
+            # Hold back one chunk so the log line can be written before the
+            # last bytes go out (a client with a Content-Length is done then).
             async for chunk in resp.aiter_raw():
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                if pending:
+                    await send({"type": "http.response.body", "body": pending, "more_body": True})
+                pending = chunk
         except httpx.HTTPError as exc:
             self.stats.upstream_errors += 1
             self._log(f"{resp.status_code} {label} upstream stream broke: {type(exc).__name__}")
+            if pending:
+                await send({"type": "http.response.body", "body": pending, "more_body": True})
             return
         finally:
             await resp.aclose()
         ms = int((time.monotonic() - started) * 1000)
         self._log(f"{resp.status_code} {label} {suffix} {ms}ms")
-        await send({"type": "http.response.body", "body": b""})
+        await send({"type": "http.response.body", "body": pending})
 
     # -- pass-through ----------------------------------------------------------
     async def _passthrough(
