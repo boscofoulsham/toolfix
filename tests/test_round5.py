@@ -797,6 +797,12 @@ def test_l8_parse_cli_shows_numbers_as_written(tmp_path, capsys):
     assert out["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].endswith("1.50}")
 
 
+def test_toolfix_test_reports_a_json_reply_that_is_not_an_object(fake, capsys):
+    # found while reviewing L1: this reached the last-resort handler (exit 1)
+    assert cli_main(["test", "--upstream", fake.url, "--model", "json-array"]) == 4
+    assert "did not return a JSON object" in capsys.readouterr().err
+
+
 # -- jsontext: the exact-number and any-depth JSON helpers ----------------------
 
 

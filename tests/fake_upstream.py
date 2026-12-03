@@ -327,6 +327,9 @@ class _Handler(BaseHTTPRequestHandler):
             msg = {"role": "assistant", "content": "Caf\u00e9 is spelled with an accent."}
             self._send(200, json.dumps(completion(model, msg), separators=(",", ":")).encode())
             return
+        if model == "json-array":
+            self._send(200, b"[1, 2]")
+            return
         if model.startswith("deep-"):
             # a Hermes call plus an extra field nested N levels deep (review 5 L1)
             depth = int(model.removeprefix("deep-"))

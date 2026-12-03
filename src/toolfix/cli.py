@@ -365,6 +365,9 @@ def cmd_test(args: argparse.Namespace) -> int:
     except ValueError:
         print(f"toolfix test: {url} did not return JSON: {resp.text[:200]!r}", file=sys.stderr)
         return EXIT_UPSTREAM
+    if not isinstance(data, dict):
+        print(f"toolfix test: {url} did not return a JSON object: {resp.text[:200]!r}", file=sys.stderr)
+        return EXIT_UPSTREAM
     outcome = repair_response(request, data, Options())
     final_calls = []
     for c in (outcome.response or {}).get("choices") or []:
