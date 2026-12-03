@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import httpx
 import openai
@@ -224,8 +225,10 @@ def test_auth_header_reaches_upstream_on_chat_path_and_is_never_logged(proxy, fa
     client(proxy).chat.completions.create(model="hermes", messages=MESSAGES, tools=TOOLS)
     headers = {k.lower(): v for k, v in fake.requests[-1]["headers"].items()}
     assert headers["authorization"] == "Bearer sk-local-test"
-    assert "sk-local-test" not in proxy.log.getvalue()
-    assert "src/app.py" not in proxy.log.getvalue()  # no content without --log-content
+    log = "\n".join(proxy.log_lines(1))
+    assert "model=hermes" in log
+    assert "sk-local-test" not in log
+    assert "src/app.py" not in log  # no content without --log-content
 
 
 def test_gzip_upstream_is_decoded(proxy):
@@ -272,7 +275,7 @@ def test_stats_and_log_lines(proxy):
     assert stats["formats"] == {"hermes": 1}
     assert stats["tool_requests"] == 3 and stats["chat_completions"] == 4
     assert stats["version"] == "0.1.0"
-    log = proxy.log.getvalue().splitlines()
+    log = proxy.log_lines(4)
     assert (
         "toolfix: 200 POST /v1/chat/completions model=hermes stream=no repaired format=hermes calls=1 retries=0"
         in log[0]
@@ -284,13 +287,14 @@ def test_stats_and_log_lines(proxy):
 def test_log_content_flag(make_proxy):
     p = make_proxy(log_content=True)
     client(p).chat.completions.create(model="hermes", messages=MESSAGES, tools=TOOLS)
-    log = p.log.getvalue()
+    log = "\n".join(p.log_lines(4))
     assert "content before:" in log and "tool_calls after:" in log and "src/app.py" in log
 
 
 def test_quiet_flag(make_proxy):
     p = make_proxy(quiet=True)
     client(p).chat.completions.create(model="hermes", messages=MESSAGES, tools=TOOLS)
+    time.sleep(0.3)
     assert p.log.getvalue() == ""
 
 
@@ -326,5 +330,5 @@ def test_model_name_is_sanitised_in_log(proxy):
         proxy.url + "/v1/chat/completions",
         json={"model": "evil\x1b[31m name\n", "messages": MESSAGES, "tools": TOOLS},
     )
-    line = proxy.log.getvalue().splitlines()[-1]
+    line = proxy.log_lines(1)[-1]
     assert "model=evil?[31m?name?" in line and "\x1b" not in line

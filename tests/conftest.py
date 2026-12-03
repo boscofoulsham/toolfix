@@ -57,6 +57,15 @@ class RunningProxy:
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def log_lines(self, n: int, timeout: float = 5.0) -> list[str]:
+        """Wait until at least ``n`` log lines exist (lines are written after the response)."""
+        deadline = time.time() + timeout
+        while True:
+            lines = self.log.getvalue().splitlines()
+            if len(lines) >= n or time.time() > deadline:
+                return lines
+            time.sleep(0.01)
+
     def stop(self) -> None:
         self.server.should_exit = True
         self.thread.join(timeout=10)

@@ -280,3 +280,11 @@ def test_serve_binary_end_to_end(fake):
     assert any("model=mistral stream=yes repaired format=mistral calls=1" in line for line in lines)
     assert "Traceback" not in err
     assert proc.returncode == 0
+
+
+def test_examples_demo_runs():
+    r = subprocess.run([sys.executable, str(EXAMPLES / "demo.py")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert "x-toolfix: repaired  x-toolfix-format: qwen3_coder_xml" in r.stdout
+    assert '"finish_reason": "tool_calls"' in r.stdout
+    assert "repaired format=qwen3_coder_xml calls=1 retries=0" in r.stdout
