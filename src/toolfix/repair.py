@@ -8,8 +8,6 @@ go through this one function.
 
 from __future__ import annotations
 
-import copy
-import json
 import secrets
 import string
 from dataclasses import dataclass, field
@@ -19,6 +17,7 @@ from .formats import (
     Call,
     Context,
     Extraction,
+    call_markup,
     extract,
     extract_tagged,
     find_think_regions,
@@ -26,6 +25,7 @@ from .formats import (
     removal_span,
 )
 from .jsonrepair import JSONRepairError, loads
+from .jsontext import dumps, load_json
 from .schema import ToolIndex, coerce, tools_from_request, validate
 
 __all__ = ["Options", "Outcome", "is_tool_request", "make_call_id", "repair_response"]
@@ -75,6 +75,9 @@ class Outcome:
     removed: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
     #: per choice index: spans of recovered call markup in the original ``content``
     call_spans: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+    #: set when repairing raised (``MemoryError``, or a bug): the response is
+    #: then the one given, untouched, and ``status`` is ``"unparsed"``
+    error: str | None = None
 
     @property
     def changed(self) -> bool:
@@ -152,7 +155,7 @@ def _tool_call_obj(name: str, args: Any, fmt: str) -> dict[str, Any]:
     return {
         "id": make_call_id(fmt),
         "type": "function",
-        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        "function": {"name": name, "arguments": dumps(args)},
     }
 
 
@@ -187,8 +190,9 @@ def _native_args(raw: Any, i: int, notes: list[str], truncated: bool = False) ->
         return None, False, True
     changed = False
     try:
-        args: Any = json.loads(raw)
-    except (ValueError, RecursionError):
+        # numbers keep their text, at any depth (see jsontext)
+        args: Any = load_json(raw)
+    except ValueError:
         try:
             args, fixed = loads(raw, allow_truncated=not truncated)
         except JSONRepairError as exc:
@@ -238,12 +242,13 @@ def _repair_native(
         args, args_changed, failed = _native_args(fn.get("arguments"), i, notes, truncated)
         any_failed = any_failed or failed
         if not failed and resolved and isinstance(args, dict):
-            args, changes = coerce(copy.deepcopy(args), tools.schema(resolved))
+            # coerce copies what it changes, so the original reply is never touched
+            args, changes = coerce(args, tools.schema(resolved))
             if changes:
                 args_changed = True
                 notes.extend(f"tool_calls[{i}] {resolved}: coerced {c}" for c in changes)
         if args_changed:
-            fn["arguments"] = json.dumps(args, ensure_ascii=False)
+            fn["arguments"] = dumps(args)
             changed = True
         tc["function"] = fn
         new_calls.append(tc)
@@ -338,7 +343,7 @@ def _repair_choice(
     if isinstance(message.get("function_call"), dict):
         fc = message["function_call"]
         if isinstance(fc.get("arguments"), (dict, list)):
-            fc["arguments"] = json.dumps(fc["arguments"], ensure_ascii=False)
+            fc["arguments"] = dumps(fc["arguments"])
             res.status = "normalised"
         res.calls = 1
         return res
@@ -360,6 +365,21 @@ def _repair_choice(
                 if found:
                     ex, reasoning_field = found, key
                     break
+
+    if truncated and not ex and not visible.strip():
+        # A cut-off reply that is only reasoning (a leading block, or the
+        # reasoning field) and holds call markup, even mid-sentence: it may
+        # be a call that was cut short or an example, so it comes back
+        # exactly as the server sent it (no stripping, no retry).
+        texts = [content or ""] + [message.get(k) for k in ("reasoning_content", "reasoning")]
+        fmt = next((f for t in texts if isinstance(t, str) and (f := call_markup(t))), None)
+        if fmt:
+            notes.append(
+                f"reply was cut off (finish_reason: {finish}) inside reasoning with tool call markup; left as sent"
+            )
+            res.status = "unparsed"
+            res.formats = [fmt]
+            return res
 
     if ex.failures:
         for f in ex.failures:
@@ -438,18 +458,56 @@ def _repair_choice(
 _PRIORITY = ["repaired", "unparsed", "normalised", "think-stripped", "unchanged"]
 
 
+def _editable(response: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``response`` that repairing may change, sharing everything else.
+
+    Repairs only replace keys of the response, its choices, their messages
+    and a message's ``function_call``, so only those are copied: no deep
+    copy (which recursed once per nesting level of any field and failed on
+    deeply nested replies, review 5 L1), and no copying of large strings.
+    """
+    new = dict(response)
+    choices = new.get("choices")
+    if isinstance(choices, list):
+        copied = []
+        for c in choices:
+            if isinstance(c, dict):
+                c = dict(c)
+                if isinstance(c.get("message"), dict):
+                    msg = c["message"] = dict(c["message"])
+                    if isinstance(msg.get("function_call"), dict):
+                        msg["function_call"] = dict(msg["function_call"])
+            copied.append(c)
+        new["choices"] = copied
+    return new
+
+
 def repair_response(request: Any, response: Any, opts: Options | None = None) -> Outcome:
     """Repair ``response`` (a ``chat.completion`` dict) for ``request``.
 
-    Never raises for odd input: anything it does not understand is returned
-    unchanged with ``status="skipped"``.
+    Never raises: anything it does not understand is returned unchanged with
+    ``status="skipped"``, and if repairing fails (``MemoryError``, or a bug)
+    the response is returned untouched with ``status="unparsed"`` and
+    ``Outcome.error`` set.
     """
-    opts = opts or Options()
+    try:
+        return _repair_response(request, response, opts or Options())
+    except Exception as exc:
+        name = type(exc).__name__
+        return Outcome(
+            response=response,
+            status="unparsed",
+            notes=[f"toolfix could not process this reply ({name}); left as the server sent it"],
+            error=f"{name}: {exc}"[:500],
+        )
+
+
+def _repair_response(request: Any, response: Any, opts: Options) -> Outcome:
     if not isinstance(response, dict) or not is_tool_request(request):
         return Outcome(response=response, status="skipped")
     defs, api_style = tools_from_request(request)
     tools = ToolIndex(defs)
-    new = copy.deepcopy(response)
+    new = _editable(response)
     choices = new.get("choices")
     if not isinstance(choices, list):
         return Outcome(response=response, status="skipped")

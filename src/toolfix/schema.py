@@ -7,16 +7,13 @@ implementation: it understands ``type`` (string or list), ``properties``,
 
 from __future__ import annotations
 
-import json
-import math
-import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .jsonrepair import JSONRepairError, loads
+from .jsontext import RawFloat, RawInt, dumps, number_from_text
 
 __all__ = ["ToolIndex", "coerce", "tools_from_request", "validate"]
-
-_INT_RE = re.compile(r"^[+-]?\d+$")
 
 
 def tools_from_request(request: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
@@ -121,29 +118,39 @@ def _matches(value: Any, t: str) -> bool:
     return True  # unknown type keyword: do not judge
 
 
-def _int(s: str) -> int | None:
-    """``int(s)``, or ``None`` past Python's digit limit (a 5000-digit "integer")."""
+def _exact_int(value: float) -> int | None:
+    """``value`` as an int when the number it was written as is a whole number.
+
+    Decided on the text (``1E2`` is 100), not the float: ``12345678901234567890.5``
+    and ``1e-400`` are floats with integer values but are not whole numbers.
+    """
+    text = value.raw if isinstance(value, RawFloat) else repr(value)
     try:
-        return int(s)
-    except ValueError:
+        d = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not d.is_finite() or d != d.to_integral_value():
+        return None
+    try:
+        return int(d)
+    except ValueError:  # past Python's digit limit
         return None
 
 
 def _coerce_one(value: Any, t: str) -> tuple[bool, Any]:
-    """Try to turn ``value`` into type ``t``. Returns ``(ok, new_value)``."""
+    """Try to turn ``value`` into type ``t``. Returns ``(ok, new_value)``.
+
+    A string becomes a number only when it is written exactly as a JSON
+    number (ASCII digits; no ``+``, ``_``, leading zeros, ``NaN`` or
+    ``Infinity``), and the number keeps that text.
+    """
     if isinstance(value, str):
         s = value.strip()
-        if t in {"integer", "number"} and _INT_RE.match(s):
-            n = _int(s)
-            return (False, value) if n is None else (True, n)
-        if t == "number":
-            try:
-                f = float(s)
-            except ValueError:
+        if t in {"integer", "number"}:
+            n = number_from_text(s)
+            if n is None or (t == "integer" and not isinstance(n, int)):
                 return False, value
-            if math.isfinite(f) and s.lower() not in {"nan", "inf", "-inf", "infinity"}:
-                return True, f
-            return False, value
+            return True, n
         if t == "boolean" and s.lower() in {"true", "false"}:
             return True, s.lower() == "true"
         if t == "null" and s.lower() in {"null", "none"}:
@@ -156,10 +163,11 @@ def _coerce_one(value: Any, t: str) -> tuple[bool, Any]:
             if _matches(parsed, t):
                 return True, parsed
         return False, value
-    if t == "integer" and isinstance(value, float) and value.is_integer():
-        return True, int(value)
+    if t == "integer" and isinstance(value, float):
+        n = _exact_int(value)
+        return (False, value) if n is None else (True, n)
     if t == "string" and isinstance(value, (int, float)) and not isinstance(value, bool):
-        return True, json.dumps(value)
+        return True, value.raw if isinstance(value, (RawFloat, RawInt)) else dumps(value)
     return False, value
 
 
@@ -168,7 +176,8 @@ def coerce(value: Any, schema: Any, path: str = "") -> tuple[Any, list[str]]:
 
     Recurses into ``properties`` and ``items``. Returns ``(value, changes)``.
     Values that already match, or that cannot be coerced safely, are left
-    alone.
+    alone. ``value`` itself is never modified: containers that change are
+    copied (only along the changed path).
     """
     changes: list[str] = []
     if not isinstance(schema, dict):
@@ -184,16 +193,26 @@ def coerce(value: Any, schema: Any, path: str = "") -> tuple[Any, list[str]]:
     if isinstance(value, dict):
         props = schema.get("properties")
         if isinstance(props, dict):
+            copied = False
             for key in list(value):
                 if key in props:
-                    value[key], sub = coerce(value[key], props[key], f"{path}.{key}" if path else key)
-                    changes.extend(sub)
+                    new, sub = coerce(value[key], props[key], f"{path}.{key}" if path else key)
+                    if sub:
+                        if not copied:  # never change the caller's object
+                            value, copied = dict(value), True
+                        value[key] = new
+                        changes.extend(sub)
     elif isinstance(value, list):
         items = schema.get("items")
         if isinstance(items, dict):
+            copied = False
             for i, item in enumerate(value):
-                value[i], sub = coerce(item, items, f"{path}[{i}]")
-                changes.extend(sub)
+                new, sub = coerce(item, items, f"{path}[{i}]")
+                if sub:
+                    if not copied:
+                        value, copied = list(value), True
+                    value[i] = new
+                    changes.extend(sub)
     return value, changes
 
 

@@ -24,9 +24,12 @@ import math
 import re
 from typing import Any
 
+from .jsontext import decode_deep, float_hook, int_hook
+
 __all__ = ["JSONRepairError", "loads", "parse_prefix", "strict_prefix"]
 
-_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+# ASCII digits only: \d would also take Arabic-Indic or full-width digits.
+_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 # Unambiguous (``\d+(?:\.\d*)?`` rather than ``\d+\.?\d*``) so a long digit
 # run that does not end the text fails in linear time.
 _TRAILING_NUMBER = re.compile(r"(?<![\w\"'])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d*)?$|[-+]$")
@@ -67,7 +70,8 @@ class JSONRepairError(ValueError):
 
 
 def _finite_float(raw: str) -> float:
-    value = float(raw)
+    """A float that keeps its text (``1.50`` stays ``1.50``, see jsontext)."""
+    value = float_hook(raw)
     if not math.isfinite(value):
         # 1e999 would become Infinity, which is not JSON
         raise JSONRepairError(f"number {raw[:20]!r} is out of range")
@@ -78,7 +82,7 @@ def _number(raw: str) -> int | float:
     if "." in raw or "e" in raw or "E" in raw:
         return _finite_float(raw)
     try:
-        return int(raw)
+        return int_hook(raw)
     except ValueError:  # more digits than Python's int conversion limit
         raise JSONRepairError(f"number with {len(raw)} digits is too long") from None
 
@@ -331,7 +335,21 @@ def _close_truncated(text: str, begin: int) -> Any:
     return value
 
 
-_STRICT = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float)
+_STRICT = json.JSONDecoder(parse_constant=_reject_constant, parse_float=_finite_float, parse_int=int_hook)
+
+
+#: Tool call arguments nested deeper than this are refused (``unparsed``).
+#: Real arguments are a few levels deep; the cap keeps a reply of a million
+#: ``[`` from being walked in Python.
+MAX_ARGUMENT_DEPTH = 10_000
+
+
+def _strict_deep(text: str, start: int) -> tuple[Any, int] | None:
+    """Strict JSON at ``start`` nested deeper than the C decoder allows."""
+    try:
+        return decode_deep(text, start, float_of=_finite_float, max_depth=MAX_ARGUMENT_DEPTH)
+    except (ValueError, MemoryError):
+        return None
 
 
 def strict_prefix(text: str, start: int) -> tuple[Any, int] | None:
@@ -342,7 +360,9 @@ def strict_prefix(text: str, start: int) -> tuple[Any, int] | None:
     """
     try:
         return _STRICT.raw_decode(text, start)
-    except (ValueError, RecursionError):
+    except RecursionError:
+        return _strict_deep(text, start)
+    except ValueError:
         return None
 
 
@@ -356,10 +376,14 @@ def loads(text: str, *, allow_truncated: bool = True) -> tuple[Any, list[str]]:
     if not isinstance(text, str):
         raise JSONRepairError(f"expected text, got {type(text).__name__}")
     try:
-        return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float), []
+        return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float, parse_int=int_hook), []
     except JSONRepairError:
         raise
-    except (ValueError, RecursionError):
+    except RecursionError:
+        deep = _strict_deep(text, 0)
+        if deep is not None and not text[deep[1] :].strip():
+            return deep[0], []
+    except ValueError:
         pass
     value, end, repairs = parse_prefix(text, 0, allow_truncated=allow_truncated)
     rest = text[end:].strip()

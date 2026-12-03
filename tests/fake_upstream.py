@@ -268,7 +268,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": {"message": "bad json"}})
             return
         with self.server.lock:
-            self.server.requests.append({"path": self.path, "headers": dict(self.headers.items()), "body": req})
+            self.server.requests.append(
+                {"path": self.path, "headers": dict(self.headers.items()), "body": req, "raw": raw}
+            )
             model = req.get("model", "")
             count = self.server.counters.get(model, 0) + 1
             self.server.counters[model] = count
@@ -324,6 +326,25 @@ class _Handler(BaseHTTPRequestHandler):
             # compact separators and \u escapes: only a byte-for-byte relay keeps them
             msg = {"role": "assistant", "content": "Caf\u00e9 is spelled with an accent."}
             self._send(200, json.dumps(completion(model, msg), separators=(",", ":")).encode())
+            return
+        if model.startswith("deep-"):
+            # a Hermes call plus an extra field nested N levels deep (review 5 L1)
+            depth = int(model.removeprefix("deep-"))
+            body = json.dumps(completion(model, SCENARIOS["hermes"]["message"]))
+            body = body[:-1] + ', "x_deep": ' + "[" * depth + "]" * depth + "}"
+            self._send(200, body.encode())
+            return
+        if model == "exact-numbers":
+            # native object arguments whose numbers do not survive float() (review 5 L8)
+            body = (
+                b'{"id":"chatcmpl-n","object":"chat.completion","created":1,"model":"exact-numbers",'
+                b'"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1",'
+                b'"type":"function","function":{"name":"run_command","arguments":{"command":"ls","ratio":'
+                b"12345678901234567890.123,"
+                b'"timeout_seconds":"30"}}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1E1,'
+                b'"completion_tokens":2,"total_tokens":12}}'
+            )
+            self._send(200, body)
             return
         if model.startswith("big-write-"):
             # a Hermes write_file whose content is N megabytes (review 4 M1)

@@ -64,6 +64,10 @@ DELIBERATELY_UNPARSED = {("reviewer2", "T15"), ("reviewer2", "T16"), ("reviewer3
 REASONING_NOW_STRIPPED = {
     ("reviewer4", "O31"): "The cache key ignores the locale, so French users get English prices.",
     ("reviewer4", "G31"): "",
+    # Round 5 (review 5 L8): the gpt-oss final-channel header right after a
+    # leading analysis block goes with that block, as in the harmony guide's
+    # raw output example; the reviewer expected it to stay.
+    ("reviewer4", "O22"): "Run `make test`.",
 }
 
 

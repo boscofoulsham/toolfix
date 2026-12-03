@@ -31,9 +31,18 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import __version__
-from .repair import Options, Outcome, is_tool_request
+from .repair import Options, Outcome
 from .sse import encode_events
-from .worker import Offload, ReplyJob, dump_json
+from .worker import (
+    Offload,
+    PreparedRequest,
+    ReplyJob,
+    ReplyResult,
+    dump_json,
+    prepare_request,
+    raw_event,
+    release_memory,
+)
 
 __all__ = ["ProxyConfig", "Stats", "ToolfixApp", "upstream_url"]
 
@@ -69,7 +78,13 @@ class ProxyConfig:
     #: upstream replies of at least this many bytes are decoded, repaired and
     #: re-encoded in a worker process, so they cannot hold up other requests
     #: (see worker.py); smaller ones in a thread. Negative: never use processes.
+    #: Request bodies of this size are decoded in a worker process too.
     offload_bytes: int = 256 * 1024
+    #: a worker process that handled a body of at least this size is replaced
+    #: afterwards, which returns the memory that body needed
+    recycle_bytes: int = 4 * 1024 * 1024
+    #: start the worker processes when the server starts (``toolfix serve``)
+    warm_workers: bool = False
 
 
 @dataclass
@@ -90,6 +105,8 @@ class Stats:
     client_disconnects: int = 0
     #: replies decoded, repaired and encoded in a worker process (large ones)
     offloaded: int = 0
+    #: request bodies decoded in a worker process (large ones)
+    offloaded_requests: int = 0
     formats: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -167,10 +184,12 @@ class ToolfixApp:
         self._client: httpx.AsyncClient | None = None
         #: requests being handled right now (including their final log line)
         self.in_flight = 0
+        #: a large body went through: return freed memory once nothing is in flight
+        self._trim_due = False
         self.options = Options(
             strip_think=config.strip_think, strict_schema=config.strict_schema, reasoning=config.reasoning
         )
-        self.offload = Offload(config.offload_bytes)
+        self.offload = Offload(config.offload_bytes, recycle_bytes=config.recycle_bytes, log=self._log)
 
     # -- plumbing --------------------------------------------------------------
     def _log(self, line: str) -> None:
@@ -238,6 +257,8 @@ class ToolfixApp:
             while True:
                 message = await receive()
                 if message["type"] == "lifespan.startup":
+                    if self.config.warm_workers:
+                        self.offload.warm()
                     await send({"type": "lifespan.startup.complete"})
                 elif message["type"] == "lifespan.shutdown":
                     await self.aclose()
@@ -250,6 +271,9 @@ class ToolfixApp:
             await self._handle(scope, receive, send)
         finally:
             self.in_flight -= 1
+            if self._trim_due and self.in_flight == 0:
+                self._trim_due = False
+                await asyncio.to_thread(release_memory)
 
     async def _handle(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         started = time.monotonic()
@@ -388,22 +412,26 @@ class ToolfixApp:
     # -- chat completions ------------------------------------------------------
     async def _chat(self, scope: dict[str, Any], body: bytes, send: Any, started: float) -> None:
         self.stats.chat_completions += 1
+        if len(body) >= self.config.recycle_bytes:
+            self._trim_due = True
+        # Decoding the request is CPU work too: a large body is decoded in a
+        # worker process, and only the keys toolfix needs come back.
         try:
-            request = json.loads(body) if body else None
-        except (ValueError, RecursionError):
-            request = None
-        if not is_tool_request(request):
+            info: PreparedRequest = await self.offload.call(prepare_request, body, len(body))
+        except Exception:  # the worker failed: forward the request untouched
+            info = PreparedRequest(None)
+        if info.worker_pid != os.getpid():
+            self.stats.offloaded_requests += 1
+        request = info.request
+        if not info.tool or request is None:
             await self._forward_buffered_body(scope, body, send, started, request)
             return
         self.stats.tool_requests += 1
-        wants_stream = bool(request.get("stream"))
-        include_usage = bool((request.get("stream_options") or {}).get("include_usage")) if wants_stream else False
-        upstream_req = dict(request)
-        if wants_stream:
-            upstream_req["stream"] = False
-            # vLLM rejects stream_options on non-streaming requests.
-            upstream_req.pop("stream_options", None)
-        payload = json.dumps(upstream_req).encode()
+        wants_stream = info.wants_stream
+        include_usage = info.include_usage
+        # The client's own bytes; for a stream, with only "stream" and
+        # "stream_options" rewritten (see worker.prepare_request).
+        payload = body if info.payload is None else info.payload
         headers = _filter_headers(scope["headers"], {"host", "content-length", "accept-encoding", "accept"})
         headers += [("accept", "application/json"), ("accept-encoding", "identity")]
         model = _safe(request.get("model", "?"))
@@ -439,6 +467,8 @@ class ToolfixApp:
                 )
                 return
             ctype = resp.headers.get("content-type", "")
+            if len(resp.content) >= self.config.recycle_bytes:
+                self._trim_due = True
             # Decoding, repairing and encoding are CPU work: done off the
             # event loop (a worker process for large replies), so one large
             # reply does not stall other proxied requests.
@@ -454,7 +484,12 @@ class ToolfixApp:
                 retry_if_empty=attempts <= self.config.retries,
                 log_content=self.config.log_content,
             )
-            done = await stream.wait(self.offload.run(job))
+            try:
+                done = await stream.wait(self.offload.run(job))
+            except Exception as exc:
+                # The worker could not finish (it raised, or the pool is
+                # shutting down): pass the reply on unchanged, never a 500.
+                done = _unprocessed_result(job, exc)
             if not done.parsed:
                 await stream.finish_error(
                     resp.status_code,
@@ -493,6 +528,8 @@ class ToolfixApp:
             what += f" calls={outcome.calls}"
         if outcome.empty:
             what += " empty"
+        if outcome.error:
+            what += f" error={outcome.error.split(':', 1)[0]}"
         stream_note = "yes" if wants_stream else "no"
         ms = int((time.monotonic() - started) * 1000)
         line = (
@@ -518,9 +555,16 @@ class ToolfixApp:
     async def _post(
         self, scope: dict[str, Any], payload: bytes, headers: list[tuple[str, str]], timeout: httpx.Timeout | None
     ) -> httpx.Response:
+        content: Any = payload
+        if len(payload) > _UPLOAD_CHUNK:
+            # Hand a large body to httpx in pieces: given as one bytes object it
+            # is joined and copied in single long calls on the event loop. The
+            # explicit Content-Length keeps httpx from using chunked encoding.
+            headers = [*headers, ("content-length", str(len(payload)))]
+            content = _chunks(payload)
         if timeout is None:
-            return await self.client.post(self._url(scope), content=payload, headers=headers)
-        return await self.client.post(self._url(scope), content=payload, headers=headers, timeout=timeout)
+            return await self.client.post(self._url(scope), content=content, headers=headers)
+        return await self.client.post(self._url(scope), content=content, headers=headers, timeout=timeout)
 
     @staticmethod
     def _relay_headers(resp: httpx.Response) -> list[tuple[str, str]]:
@@ -556,6 +600,29 @@ class ToolfixApp:
             return
         model = _safe(request.get("model", "?")) if isinstance(request, dict) else "?"
         await self._stream_back(send, resp, label, started, f"model={model} no tools, passthrough")
+
+
+_UPLOAD_CHUNK = 256 * 1024
+
+
+async def _chunks(data: bytes) -> AsyncIterator[bytes]:
+    for i in range(0, len(data), _UPLOAD_CHUNK):
+        yield data[i : i + _UPLOAD_CHUNK]
+
+
+def _unprocessed_result(job: ReplyJob, exc: BaseException) -> ReplyResult:
+    """The reply unchanged, marked ``unparsed``: built without decoding it."""
+    name = type(exc).__name__
+    outcome = Outcome(
+        response=None,  # type: ignore[arg-type]
+        status="unparsed",
+        notes=[f"toolfix could not process this reply ({name}); left as the server sent it"],
+        error=f"{name}: {exc}"[:500],
+    )
+    body = None
+    if job.wants_stream:
+        body = job.content if job.sse else raw_event(job.content)
+    return ReplyResult(parsed=True, outcome=outcome, body=body)
 
 
 class _SSEWriter:

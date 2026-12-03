@@ -34,12 +34,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .jsonrepair import JSONRepairError, loads, parse_prefix, strict_prefix
+from .jsontext import number_from_text
 from .schema import ToolIndex
 
 __all__ = [
     "Call",
     "Context",
     "Extraction",
+    "call_markup",
     "extract",
     "extract_tagged",
     "find_think_regions",
@@ -111,8 +113,56 @@ def _ast_parse(source: str) -> ast.Expression:
 
 
 def _literal(source: str) -> Any:
-    """``ast.literal_eval`` without warnings: literals only, nothing is executed."""
-    return ast.literal_eval(_ast_parse(source))
+    """A Python literal with a JSON equivalent (see :func:`_py_json_value`)."""
+    return _py_json_value(_ast_parse(source).body, source)
+
+
+def _py_number(node: ast.AST, value: int | float, source: str) -> int | float:
+    # Keep the number's text when it is written as a JSON number (1.50 stays
+    # 1.50); Python-only spellings (1_000, 0x10, .5) become the plain number.
+    text = ast.get_source_segment(source, node)
+    exact = number_from_text(text) if text else None
+    if exact is not None:
+        return exact
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("number is out of range")
+    str(value)  # ValueError past Python's digit limit
+    return value
+
+
+def _py_json_value(node: ast.AST, source: str) -> Any:
+    """Evaluate a Python literal that has a JSON equivalent, without executing anything.
+
+    Strings, numbers, ``True``/``False``/``None``, lists, tuples and dicts
+    with string keys. Anything else (sets, bytes, complex numbers, ``...``,
+    names, calls) raises ``ValueError``: it cannot be a JSON argument.
+    """
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if value is None or isinstance(value, (bool, str)):
+            return value
+        if type(value) in (int, float):
+            return _py_number(node, value, source)
+        raise ValueError(f"{type(value).__name__} is not a JSON value")
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.USub, ast.UAdd))
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) in (int, float)
+    ):
+        operand = node.operand.value
+        return _py_number(node, -operand if isinstance(node.op, ast.USub) else operand, source)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_py_json_value(e, source) for e in node.elts]
+    if isinstance(node, ast.Dict):
+        out: dict[str, Any] = {}
+        for k, v in zip(node.keys, node.values, strict=True):
+            key = None if k is None else _py_json_value(k, source)
+            if not isinstance(key, str):
+                raise ValueError("dict keys must be strings")
+            out[key] = _py_json_value(v, source)
+        return out
+    raise ValueError(f"{type(node).__name__} is not a literal")
 
 
 class _Bad(Exception):
@@ -395,6 +445,11 @@ _NOT_REASONING = re.compile(r"`|<tool_call|<function=|\[TOOL_CALLS\]|<\||<｜|<s
 #: https://github.com/vllm-project/vllm/blob/main/vllm/reasoning/basic_parsers.py
 REASONING_MODES = ("leading", "lone-close")
 
+#: The header of gpt-oss's final-channel message, right after a leading
+#: analysis message (OpenAI harmony guide, "<|start|>{header}<|message|>"):
+#: https://developers.openai.com/cookbook/articles/openai-harmony
+_HARMONY_FINAL_HEADER = re.compile(r"(?:<\|start\|>assistant)?<\|channel\|>final<\|message\|>")
+
 
 def _reasoning_close(text: str, inner: int) -> int:
     """Position of the ``</think>`` that ends a leading block, or -1.
@@ -469,7 +524,13 @@ def find_think_regions(text: str, mode: str = "leading") -> list[tuple[int, int,
             close = text.find("<|end|>", inner)
             if close == -1:
                 return [(lead, len(text), inner, len(text))]
-            return [(lead, close + len("<|end|>"), inner, close)]
+            end = close + len("<|end|>")
+            # The guide's raw output puts the answer in the next message,
+            # whose header goes with the reasoning block:
+            #   <|channel|>analysis<|message|>User asks: "What is 2 + 2?" Simple
+            #   arithmetic. Provide answer.<|end|><|start|>assistant<|channel|>final<|message|>2 + 2 = 4.<|return|>
+            m = _HARMONY_FINAL_HEADER.match(text, end)
+            return [(lead, m.end() if m else end, inner, close)]
     for opener, closer in (
         ("<|channel>thought", "<channel|>"),
         # Magistral: mistral-common's SpecialTokens.begin_think / end_think,
@@ -882,19 +943,14 @@ def _xml_value(raw: str, prop: Any, repairs: list[str]) -> Any:
     if s.lower() == "null" and ("null" in types or len(types) == 1):
         return None
     for ty in types:
-        if ty == "integer" and re.fullmatch(r"[+-]?\d+", s):
-            try:
-                return int(s)
-            except ValueError:  # past Python's digit limit: leave as text
-                continue
-        if ty == "number":
-            try:
-                f = float(s)
-            except ValueError:
-                continue
-            if not math.isfinite(f):
-                continue
-            return int(f) if f.is_integer() and re.fullmatch(r"[+-]?\d+(\.0*)?", s) else f
+        if ty in {"integer", "number"}:
+            # Only a value written exactly as a JSON number (ASCII digits, no
+            # "+", "_" or leading zeros) becomes a number, and it keeps its
+            # text; anything else stays a string.
+            n = number_from_text(s)
+            if n is not None and (ty == "number" or isinstance(n, int)):
+                return n
+            continue
         if ty == "boolean" and s.lower() in {"true", "false"}:
             return s.lower() == "true"
         if ty in {"object", "array"}:
@@ -1388,9 +1444,9 @@ def extract_pythonic(text: str, ctx: Context) -> Extraction:
             if kw.arg is None:
                 return out
             try:
-                args[kw.arg] = ast.literal_eval(kw.value)
+                args[kw.arg] = _py_json_value(kw.value, body)
             except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
-                return out
+                return out  # not a JSON value (a set, bytes, a name...): not a call
         parsed.append((name, args))
     for k, (name, args) in enumerate(parsed):
         out.calls.append(Call("pythonic", name, args, start if k == 0 else end, end, []))
@@ -1689,6 +1745,23 @@ def _too_many_markers(fn: Callable[[str, Context], Extraction], text: str) -> Ex
             reason = f"more than {MAX_CALL_MARKERS} tool call markers; left unrepaired"
             return Extraction(failures=[Failure(fmt, first, reason)])
     return None
+
+
+def call_markup(text: str) -> str | None:
+    """The format of the first tool call marker anywhere in ``text`` (also in
+    code or mid-sentence), or ``None``. A cut-off reply that is only
+    reasoning holding such markup is returned exactly as it was sent."""
+    first: tuple[int, str] | None = None
+    pairs = [p for ps in _MARKERS.values() for p in ps] + [("deepseek", _DS_CALLS_BEGIN)]
+    for fmt, marker in pairs:
+        if isinstance(marker, str):
+            pos = text.find(marker)
+        else:
+            m = marker.search(text)
+            pos = m.start() if m else -1
+        if pos != -1 and (first is None or pos < first[0]):
+            first = (pos, fmt)
+    return first[1] if first else None
 
 
 def extract_tagged(text: str, ctx: Context) -> Extraction:

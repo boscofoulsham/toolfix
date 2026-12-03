@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import logging
 import os
 import socket
@@ -14,6 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__
+from .jsontext import dumps, load_json
 from .repair import Options, Outcome, repair_response
 
 EXIT_OK = 0
@@ -168,8 +168,8 @@ def _read_text(path: str, what: str) -> str:
 def _read_json_file(path: str, what: str) -> Any:
     text = _read_text(path, what)
     try:
-        return json.loads(text)
-    except (ValueError, RecursionError) as exc:
+        return load_json(text)
+    except ValueError as exc:
         raise UsageError(f"{what} file {path} is not valid JSON: {exc}") from None
 
 
@@ -197,8 +197,8 @@ def _load_response(path: str, finish_reason: str) -> dict[str, Any]:
     """
     text = _read_text(path, "response")
     try:
-        data = json.loads(text)
-    except (ValueError, RecursionError):
+        data = load_json(text)
+    except ValueError:
         data = None
     if isinstance(data, dict) and isinstance(data.get("choices"), list):
         return data
@@ -235,7 +235,7 @@ def _describe(original: dict[str, Any], outcome: Outcome) -> str:
         lines.append("")
         lines.append(f"before ({label}.content, finish_reason={choice.get('finish_reason')}):")
         content = msg.get("content")
-        lines.append(_indent(content if isinstance(content, str) else json.dumps(content)))
+        lines.append(_indent(content if isinstance(content, str) else dumps(content)))
         if msg.get("tool_calls"):
             lines.append("before (tool_calls):")
             for tc in msg["tool_calls"]:
@@ -249,7 +249,7 @@ def _describe(original: dict[str, Any], outcome: Outcome) -> str:
             lines.append("  unchanged")
             continue
         new_content = new_msg.get("content")
-        lines.append(f"  content: {json.dumps(new_content, ensure_ascii=False)}")
+        lines.append(f"  content: {dumps(new_content)}")
         for k, tc in enumerate(new_msg.get("tool_calls") or []):
             fn = tc.get("function") or {}
             lines.append(f"  tool_calls[{k}]: {fn.get('name')} {fn.get('arguments')}")
@@ -279,7 +279,7 @@ def cmd_parse(args: argparse.Namespace) -> int:
     )
     if args.json:
         print(
-            json.dumps(
+            dumps(
                 {
                     "status": outcome.status,
                     "formats": outcome.formats,
@@ -287,13 +287,12 @@ def cmd_parse(args: argparse.Namespace) -> int:
                     "response": outcome.response,
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
     else:
         print(_describe(response, outcome))
     if out_path:
-        out_path.write_text(json.dumps(outcome.response, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        out_path.write_text(dumps(outcome.response, indent=2) + "\n", encoding="utf-8")
         print(f"wrote {out_path}", file=sys.stderr)
     return EXIT_UNPARSED if outcome.status == "unparsed" else EXIT_OK
 
@@ -362,8 +361,8 @@ def cmd_test(args: argparse.Namespace) -> int:
         print(f"toolfix test: {url} returned HTTP {resp.status_code}: {resp.text[:500]}", file=sys.stderr)
         return EXIT_UPSTREAM
     try:
-        data = resp.json()
-    except (ValueError, RecursionError):
+        data = load_json(resp.content)
+    except ValueError:
         print(f"toolfix test: {url} did not return JSON: {resp.text[:200]!r}", file=sys.stderr)
         return EXIT_UPSTREAM
     outcome = repair_response(request, data, Options())
@@ -392,7 +391,7 @@ def cmd_test(args: argparse.Namespace) -> int:
         verdict, code = "no tool call: the model answered without calling a tool", EXIT_UNPARSED
     if args.json:
         print(
-            json.dumps(
+            dumps(
                 {
                     "verdict": verdict.split(":")[0],
                     "status": outcome.status,
@@ -402,7 +401,6 @@ def cmd_test(args: argparse.Namespace) -> int:
                     "repaired": outcome.response,
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
     else:
@@ -427,6 +425,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     from .proxy import ProxyConfig, ToolfixApp
+    from .worker import limit_heap_growth
 
     family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
@@ -450,11 +449,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         quiet=args.quiet,
         timeout=args.timeout,
         keepalive=args.keepalive,
+        # start the worker processes for large bodies with the server, so the
+        # first large reply does not wait for them to import
+        warm_workers=True,
     )
     app = ToolfixApp(config)
-    # Start the worker processes for large replies now, so the first large
-    # reply does not wait for them to import.
-    app.offload.warm()
+    limit_heap_growth()  # large bodies come and go; give their memory back
     shown_host = f"[{args.host}]" if family == socket.AF_INET6 else args.host
     print(
         f"toolfix {__version__} listening on http://{shown_host}:{port}/v1 -> {upstream} "

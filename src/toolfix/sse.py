@@ -15,10 +15,11 @@ optional usage chunk with empty ``choices``, then ``data: [DONE]``.
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Iterable
 from typing import Any
+
+from .jsontext import dumps, load_json
 
 __all__ = ["assemble_stream", "completion_to_chunks", "encode_events", "parse_sse"]
 
@@ -92,10 +93,11 @@ def completion_to_chunks(completion: dict[str, Any], include_usage: bool = False
 
 
 def _dump(obj: Any) -> bytes:
+    # numbers as they were written, at any depth (see jsontext)
     try:
-        return json.dumps(obj, ensure_ascii=False).encode()
+        return dumps(obj).encode()
     except UnicodeEncodeError:  # lone surrogates: ASCII escapes are still valid JSON
-        return json.dumps(obj).encode()
+        return dumps(obj, ensure_ascii=True).encode()
 
 
 def encode_events(chunks: Iterable[dict[str, Any]]) -> bytes:
@@ -118,8 +120,8 @@ def parse_sse(raw: bytes | str) -> list[Any]:
                     events.append("[DONE]")
                 else:
                     try:
-                        events.append(json.loads(payload))
-                    except (ValueError, RecursionError):
+                        events.append(load_json(payload))
+                    except ValueError:
                         events.append(payload)
             continue
         if line.startswith(":"):

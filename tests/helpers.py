@@ -72,3 +72,24 @@ def response(content: Any, finish_reason: str = "stop", **message_extra: Any) ->
 def calls_of(resp: dict[str, Any], choice: int = 0) -> list[tuple[str, Any]]:
     msg = resp["choices"][choice]["message"]
     return [(tc["function"]["name"], json.loads(tc["function"]["arguments"])) for tc in msg.get("tool_calls") or []]
+
+
+# -- jobs for toolfix.worker.Offload tests (importable in spawned workers) -----
+
+
+def pid_job(_: object) -> int:
+    import os
+
+    return os.getpid()
+
+
+def slow_job(seconds: float) -> int:
+    import os
+    import time
+
+    time.sleep(seconds)
+    return os.getpid()
+
+
+def memory_error_job(_: object) -> None:
+    raise MemoryError("simulated")
