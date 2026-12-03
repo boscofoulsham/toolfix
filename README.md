@@ -56,7 +56,7 @@ after (finish_reason=tool_calls):
 
 Note `max_lines` and `timeout_seconds` became integers because the tool schema says so, the reasoning was stripped, and the prose was kept.
 
-`examples/demo.py` runs the real proxy (`toolfix serve`) between a plain HTTP client and a fake model server that answers in Qwen3-Coder XML. Output of one run (verbatim; the call id is random):
+`examples/demo.py` runs the real proxy (`toolfix serve`) between a plain HTTP client and a fake model server that answers in Qwen3-Coder XML. Output of one run (verbatim; the call id, ports and timing differ per run):
 
 ```text
 $ python examples/demo.py
@@ -68,7 +68,7 @@ x-toolfix: repaired  x-toolfix-format: qwen3_coder_xml
     "content": "I'll read the failing test first.",
     "tool_calls": [
       {
-        "id": "call_YqvQbWUYUQ6kxaJZFdtU6kwc",
+        "id": "call_ubqcBf2nI4CxUwDsceHGk8fj",
         "type": "function",
         "function": {
           "name": "read_file",
@@ -81,8 +81,8 @@ x-toolfix: repaired  x-toolfix-format: qwen3_coder_xml
 }
 
 proxy log (stderr):
-toolfix 0.1.0 listening on http://127.0.0.1:47203/v1 -> http://127.0.0.1:47250 (retries=1, strip-think=on)
-toolfix: 200 POST /v1/chat/completions model=qwen3-coder-xml stream=no repaired format=qwen3_coder_xml calls=1 retries=0 90ms
+toolfix 0.1.0 listening on http://127.0.0.1:47200/v1 -> http://127.0.0.1:47250 (retries=1, strip-think=on)
+toolfix: 200 POST /v1/chat/completions model=qwen3-coder-xml stream=no repaired format=qwen3_coder_xml calls=1 retries=0 49ms
 ```
 
 ## Quickstart
@@ -132,10 +132,11 @@ toolfix serve --upstream URL [--host 127.0.0.1] [--port 4000] [--retries 1]
 | `--no-strip-think` | off | Keep `<think>...</think>` reasoning in `content`. By default it is removed when the request has tools. |
 | `--strict-schema` | off | If a recovered call's arguments fail the tool's JSON schema (missing required key, wrong type), leave the response untouched instead. |
 | `--log-content` | off | Also log model output before and after repair, plus repair notes. Off by default: toolfix never logs content otherwise. |
-| `--timeout SECONDS` | `600` | Upstream read timeout. Timeouts become HTTP 504, unreachable upstreams 502. |
+| `--timeout SECONDS` | `600` | Upstream read timeout. Timeouts become HTTP 504, unreachable upstreams 502. Not applied to streaming tool requests while keep-alives are on (see below). |
+| `--keepalive SECONDS` | `10` | While a streaming request with tools is being buffered, send an SSE comment (`: keep-alive`) this often so the agent does not time out. `0` turns it off. |
 | `--quiet` | off | No per-request log lines. |
 
-Every request goes to the upstream unchanged, headers (including `Authorization`) included. Only `POST .../chat/completions` requests that define `tools` (or legacy `functions`) and do not set `tool_choice: "none"` are inspected. Everything else, including chat requests without tools, streams through byte for byte.
+Every request goes to the upstream with its method, path, query, body and headers (including `Authorization` and `Cookie`), minus `Host` and hop-by-hop headers. toolfix adds no headers of its own and keeps no cookies between requests. Only `POST .../chat/completions` requests that define `tools` (or legacy `functions`) and do not set `tool_choice: "none"` are inspected; for those it asks the upstream for an uncompressed JSON reply (`Accept: application/json`, `Accept-Encoding: identity`). Everything else, including chat requests without tools, streams through byte for byte. When nothing needed repairing, a non-streaming reply is also passed back byte for byte. If the client disconnects (for example you press Stop in the agent), toolfix closes the upstream request, so the model server stops generating.
 
 One line per request goes to stderr:
 
@@ -143,7 +144,7 @@ One line per request goes to stderr:
 toolfix: 200 POST /v1/chat/completions model=qwen3-coder-xml stream=no repaired format=qwen3_coder_xml calls=1 retries=0 90ms
 ```
 
-Inspected responses carry headers: `x-toolfix` (`repaired`, `normalised`, `unparsed`, `think-stripped`, `unchanged`, or `skipped` when the upstream body is not a completion), `x-toolfix-format` and `x-toolfix-retries`. `GET /toolfix/stats` returns counters as JSON (requests, repaired, normalised, unparsed, retries, upstream errors, repairs per format, uptime).
+Inspected responses carry headers (unless a keep-alive was already sent, see Limits): `x-toolfix` (`repaired`, `normalised`, `unparsed`, `think-stripped`, `unchanged`, or `skipped` when the upstream body is not a completion), `x-toolfix-format` and `x-toolfix-retries`. `GET /toolfix/stats` returns counters as JSON (requests, repaired, normalised, unparsed, retries, upstream errors, repairs per format, uptime).
 
 ### `toolfix parse`
 
@@ -197,6 +198,23 @@ There is no config file and no environment variable for `serve`; everything is a
 
 A call is only accepted when its name matches a tool in the request (exactly, or ignoring case and `-`/`_`), and its arguments parse to a JSON object. Each format's source is cited next to its parser in `src/toolfix/formats.py`.
 
+toolfix would rather miss a call than run an example, because tools can be destructive (`run_command`). So it is deliberately conservative:
+
+- Markup inside inline code or any fenced code block is never a call. The one exception is a fenced JSON call that is the entire reply.
+- A marker-based call must start the reply or a line, or follow a sentence end (`.`, `:`, `!`, `?`). Only whitespace or end-of-turn tokens may follow it. So `Qwen emits <tool_call>...</tool_call> and vLLM parses it` stays text.
+- Whole-reply JSON (`bare_json`, `fenced_json`, `pythonic`) must have exactly the call shape. OpenAI tool definitions (`{"type": "function", "function": ...}`), objects with a `description`, and arguments that are a JSON Schema (`{"type": "object", "properties": ...}`) are never calls. If the request sets `response_format` to JSON, whole-reply JSON is never converted.
+- Reasoning is only removed when it leads the reply (`<think>...</think>` at the start, or a `</think>` with nothing code-like before it, as vLLM's qwen3 and deepseek_r1 reasoning parsers treat it). `<think>` text in code, prose or tool arguments is left alone.
+
+Measured on the labelled corpus in `tests/corpus.py` (77 invented replies; `tests/test_corpus.py` asserts these numbers):
+
+| Set | Replies | Result |
+| --- | --- | --- |
+| Ordinary coding replies (code, configs, JSON, diffs, code that handles `tool_calls` or `<think>`) | 31 | 0 converted, 0 changed (2 with a leading `<think>` block: only that block removed) |
+| Replies that explain or show tool calls, JSON or tool definitions (fenced and unfenced, including an `rm -rf` example) | 21 | 0 converted, 0 changed |
+| Genuine calls written as text, across all formats | 25 | 25 recovered exactly (100%) |
+
+The corpus is mine, built from the documented formats, so treat the recall figure as "the documented formats work", not as a measure on real model traffic.
+
 | `x-toolfix-format` | Looks like | Models | Source |
 | --- | --- | --- | --- |
 | `hermes` | `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` | Qwen2.5, Qwen3, QwQ, Hermes | vLLM `hermes` parser and template; [Qwen function calling docs](https://qwen.readthedocs.io/en/latest/framework/function_call.html) |
@@ -204,39 +222,45 @@ A call is only accepted when its name matches a tool in the request (exactly, or
 | `mistral` | `[TOOL_CALLS][{...}]`, `[TOOL_CALLS]NAME[CALL_ID]id[ARGS]{...}`, `[TOOL_CALLS]NAME[ARGS]{...}` | Mistral 7B v0.3, Mistral Small 3.2, Ministral 3, Magistral | `mistral-common` instruct tokenisers (before v11, v11, v13 and later) |
 | `bare_json` | whole reply is `{"name": ..., "parameters": {...}}` (or a list, or `;`-separated) | Llama 3.1, 3.2, 4 and others | [Llama 3.1 prompt format](https://dev.meta.ai/llama/docs/model-cards-and-prompt-formats/llama3_1) |
 | `llama_json` | `<|python_tag|>{"name": ..., "parameters": {...}}` | Llama 3.x | same |
+| `llama_function_tag` | `<function=NAME>{"arg": "value"}</function>` | Llama 3.1 custom tools | [Llama 3.1 prompt format](https://dev.meta.ai/llama/docs/model-cards-and-prompt-formats/llama3_1) |
 | `pythonic` | whole reply is `[read_file(path='a.py')]` (parsed with `ast`, never evaluated) | Llama 3.2 1B/3B, Llama 4, ToolACE | [vLLM tool calling docs](https://docs.vllm.ai/en/stable/features/tool_calling.html) |
 | `deepseek` | `<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>...<｜tool▁sep｜>...` (V3/R1 and V3.1 layouts) | DeepSeek-V3-0324, R1-0528, V3.1 | vLLM `deepseek_v3`/`deepseek_v31` parsers and V3.1 template |
 | `harmony` | `<|channel|>commentary to=functions.NAME <|constrain|>json<|message|>{...}<|call|>` | gpt-oss | [OpenAI harmony guide](https://developers.openai.com/cookbook/articles/openai-harmony) |
-| `gemma` | `<|tool_call>call:NAME{key:<|"|>value<|"|>}<tool_call|>`, FunctionGemma's `<start_function_call>` form | Gemma 4, FunctionGemma | [Gemma 4 prompt formatting](https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4) |
-| `fenced_json` | a ```` ```json ```` or ```` ```tool_call ```` block holding `{"name": ..., "arguments": ...}` | models prompted with tools but no native format | no official source: a heuristic |
+| `gemma` | `<|tool_call>call:NAME{key:<|"|>value<|"|>}<tool_call|>` (or ending `<turn|>`), FunctionGemma's `<start_function_call>` form | Gemma 4, FunctionGemma | [Gemma 4 prompt formatting](https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4) |
+| `fenced_json` | a ```` ```json ```` or ```` ```tool_call ```` block holding `{"name": ..., "arguments": ...}`, when that block is the whole reply | models prompted with tools but no native format | no official source: a heuristic |
 
 A suffix `@reasoning` (for example `hermes@reasoning`) means the call was found inside `<think>` or the `reasoning_content`/`reasoning` field, with nothing else in the reply ([vllm-project/vllm#39056](https://github.com/vllm-project/vllm/issues/39056)). Only the tagged formats are trusted there.
 
 It also normalises tool calls the server did parse: `arguments` sent as an object instead of a string, invalid JSON in `arguments`, double-encoded arguments, missing `id`/`type`, a tool name in the wrong case, and `finish_reason: "stop"` next to tool calls.
 
-Argument repairs: trailing commas, single quotes, `True`/`False`/`None`, unquoted keys, raw newlines in strings, unknown escapes, and a missing final `}`/`]` (only when the text stops right after a complete value, and never when `finish_reason` is `length`). Then obvious type slips are fixed from the tool schema (`"3"` to `3` for an integer, `"true"` to `true`, a JSON string to an object or array). If anything would need a guess, the response is left exactly as the server sent it and marked `x-toolfix: unparsed`.
+Argument repairs: trailing commas, single quotes, `True`/`False`/`None`, unquoted keys, raw newlines in strings, unknown escapes, and a missing final `}`/`]` (only when the text stops right after a complete string, object, array or literal, never after a number, which might have been cut short, and never when `finish_reason` is `length`). Then obvious type slips are fixed from the tool schema (`"3"` to `3` for an integer, `"true"` to `true`, a JSON string to an object or array). If anything would need a guess, the response is left as the server sent it (byte for byte when not streaming) and marked `x-toolfix: unparsed`.
 
 ## How it works
 
 1. The proxy (a small ASGI app on uvicorn, upstream calls through httpx) forwards every request.
 2. For chat completions with tools, it reads the whole upstream reply (if the client asked for a stream, it asks the upstream for a non-streaming reply instead).
-3. A pure-function parser looks for tool calls in `content`, outside reasoning and code blocks, and cuts them out, keeping any prose.
+3. A pure-function parser looks for tool calls in `content`, outside the leading reasoning block and outside code, applying the rules above, and cuts them out, keeping any prose.
 4. It builds `message.tool_calls` (ids `call_<24 random chars>`, `type: "function"`, arguments as a JSON string) and sets `finish_reason: "tool_calls"`.
-5. If the reply was empty, it retries. Then it returns JSON, or replays the result as a valid SSE stream (role delta, content, tool call deltas with index/id/name/arguments, finish chunk, usage chunk when `stream_options.include_usage` is set, `data: [DONE]`).
+5. If the reply was empty, it retries. Then it returns JSON (byte for byte when nothing changed), or replays the result as a valid SSE stream (role delta, content, tool call deltas with index/id/name/arguments, finish chunk, usage chunk when `stream_options.include_usage` is set, `data: [DONE]`).
 
 Dependencies: `httpx` (async upstream client with streaming and timeouts) and `uvicorn` (the HTTP server). No framework, no telemetry, no network calls other than to your `--upstream`.
 
 ## Limits
 
 - **Not tested against live models by me.** Every format was implemented from the documentation and parser sources cited above and tested with fixtures and a fake model server. If your model emits something toolfix misses or gets wrong, please open an issue with the raw response (`toolfix serve --log-content`, or `toolfix test --json`).
-- **Streaming with tools is buffered.** When tools are present and the client asks for a stream, nothing is sent until the model has finished; the stream is then replayed in one go. Long generations feel slower, and an agent with a short time-to-first-token timeout may give up. Requests without tools stream normally.
-- **False positives are possible.** A well-formed call to one of your tools written in plain prose (not in a code span) is converted, as is a whole reply that is a JSON object shaped exactly like a call to one of your tools. ```` ```json ```` blocks only count when every code block in the reply is a call and nothing follows the last one.
-- **Format edge cases.** In Qwen3-Coder XML, a parameter value that itself contains `</parameter>` or `</function>` cannot be parsed reliably. Gemma 4 booleans, arrays and nested objects are not documented by Google; they are parsed with the same lenient JSON reader, unconfirmed. Harmony is only recognised with its special tokens. The DeepSeek layouts come from vLLM's parsers and template, not DeepSeek's own documentation. DeepSeek V3.2/V4, Kimi K2, GLM and Granite formats are not supported.
-- **Server-side failures can't be repaired.** If the model server's own parser fails and returns an error (for example [ollama/ollama#15315](https://github.com/ollama/ollama/issues/15315)), the raw text never reaches toolfix; the error is passed through.
+- **Streaming with tools is buffered.** When tools are present and the client asks for a stream, no tokens are sent until the model has finished; the stream is then replayed in one go, so long generations feel slower. Every `--keepalive` seconds an SSE comment is sent so agents do not time out; most SSE clients (the OpenAI SDKs included) ignore comments, but a hand-written parser might not (`--keepalive 0` turns them off). Once a keep-alive has gone out the status is already 200, so an upstream error arrives as a `data: {"error": ...}` event and the `x-toolfix*` headers are missing. With keep-alives on, streaming tool requests have no read timeout (they end when the model finishes or the client disconnects). Requests without tools stream normally.
+- **False positives are still possible, and tools can be destructive.** The rules above block examples in code blocks, quoted markup and tool definitions (0 of 52 ordinary or explanatory corpus replies converted). Two cases remain and are tested as known limits:
+  - a whole reply that is exactly `{"name": <one of your tools>, "arguments": {...}}` is converted, because that is Llama's documented call format (set `response_format` to JSON when you want JSON back);
+  - an unfenced example that ends the reply right after "like this:" looks exactly like a real call.
+  If your agent exposes a shell or file-deleting tool, keep its own confirmation step on.
+- **Being conservative costs some real calls.** A call that is followed by more prose, starts mid-sentence, or sits inside a code block is left as text (unchanged, not guessed). A `</think>` with plain prose before it and no `<think>` is treated as the end of reasoning, as a DeepSeek-R1-style template would produce.
+- **Format edge cases.** In Qwen3-Coder XML, values are split by structure: a value that contains `</parameter>` directly followed by another `<parameter=`, or `</function>` directly followed by `</tool_call>`, is cut there. Gemma 4 booleans, arrays and nested objects are not documented by Google; they are parsed with the same lenient JSON reader, unconfirmed. Harmony is only recognised with its special tokens. The DeepSeek layouts come from vLLM's parsers and template, not DeepSeek's own documentation. DeepSeek V3.2/V4, Kimi K2, GLM and Granite formats are not supported.
+- **Server-side failures can't be repaired.** If the model server's own parser consumes the raw text and drops the call (for example [ollama/ollama#15315](https://github.com/ollama/ollama/issues/15315), where Ollama logs a parse error, drops the Gemma 4 call and the request can hang), the text never reaches toolfix, so there is nothing to repair. Any error the server does return is passed through.
 - **Only `/chat/completions` is inspected.** The Responses API, `/v1/completions` and Ollama's native `/api/chat` pass through untouched. Aider mostly edits through text formats rather than tool calls, so it gains little.
 - Calls recovered from the Mistral format get 9-character alphanumeric ids instead of `call_...`, because Mistral chat templates reject other ids.
 - With the legacy `functions` API only one call can be returned; a reply with several calls is left unchanged.
-- Retries resend the identical request; at temperature 0 the same empty reply may come back.
+- Retries resend the identical request, also when the model spent its whole `max_tokens` on reasoning (`finish_reason: length` with no answer), which doubles the wait and often ends the same way; at temperature 0 the same empty reply may come back. Use `--retries 0` to turn retries off. After a retry, `usage` is the sum over all attempts, so it reflects the compute actually used.
+- A reply that was repaired, retried or re-emitted as a stream is re-serialised JSON (same values, possibly different spacing and escaping); only unchanged non-streaming replies are byte-identical.
 - Removing `<think>` from `content` hides reasoning from agents that show it; use `--no-strip-think`. The separate `reasoning_content`/`reasoning` field is left as is, apart from a tool call cut out of it.
 - Counters in `/toolfix/stats` live in memory and reset on restart.
 - Developed and tested on Linux with Python 3.10 to 3.13. It is pure Python and should work on macOS and Windows, but I have not run it there.

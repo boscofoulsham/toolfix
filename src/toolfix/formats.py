@@ -13,14 +13,18 @@ Safety rules shared by every extractor:
   JSON object; nothing is ever invented;
 * markup that looks like a tool call but cannot be parsed is reported as a
   failure, and the caller then leaves the whole response untouched;
-* calls inside inline code spans are ignored, and calls inside a fenced code
-  block are only accepted when the fence holds nothing but tool calls.
+* calls inside inline code spans or fenced code blocks are ignored (a fenced
+  JSON block counts only when it is the entire reply);
+* marker-based calls must start the reply, a line or follow a sentence end,
+  and only whitespace or end-of-turn tokens may follow them, so markup quoted
+  in an explanation is left alone.
 """
 
 from __future__ import annotations
 
 import ast
 import bisect
+import itertools
 import json
 import math
 import re
@@ -89,6 +93,10 @@ class Context:
     #: when the upstream stopped because of max_tokens (``finish_reason:
     #: length``), where missing text may be more than a bracket.
     allow_truncated: bool = True
+    #: allow the whole-reply formats (bare JSON, a lone fenced JSON block,
+    #: pythonic lists). Off when the request asked for JSON output
+    #: (``response_format``), where a JSON reply is the expected answer.
+    allow_whole: bool = True
 
 
 def _ast_parse(source: str) -> ast.Expression:
@@ -152,20 +160,40 @@ def _call_from_obj(obj: Any, ctx: Context, repairs: list[str]) -> tuple[str, dic
         raise _Bad("tool call has no 'name'")
     name = _resolve(obj["name"], ctx)
     args = obj["arguments"] if "arguments" in obj else obj.get("parameters")
-    return name, _parse_args(args, ctx, repairs)
+    parsed = _parse_args(args, ctx, repairs)
+    if _schema_like(parsed) and not _tool_takes_schema_keys(name, ctx):
+        raise _Bad("arguments look like a JSON Schema (a tool definition), not a call")
+    return name, parsed
+
+
+def _schema_like(args: Any) -> bool:
+    """True for ``{"type": "object", "properties"/"required": ...}``: a tool definition's parameters."""
+    return isinstance(args, dict) and args.get("type") == "object" and bool({"properties", "required"} & set(args))
+
+
+def _tool_takes_schema_keys(name: str, ctx: Context) -> bool:
+    props = ctx.tools.schema(name).get("properties")
+    return isinstance(props, dict) and bool({"type", "properties", "required"} & set(props))
 
 
 def _looks_like_call(obj: Any) -> bool:
-    """Strict shape check used for bare/fenced JSON: name + args, nothing else."""
-    if not isinstance(obj, dict):
+    """Strict shape check for whole-reply JSON: ``name`` plus ``arguments``/``parameters``.
+
+    OpenAI tool definitions (``{"type": "function", "function": {...}}``),
+    objects with a ``description``, and objects whose arguments are a JSON
+    Schema are not calls.
+    """
+    if not isinstance(obj, dict) or "function" in obj:
         return False
-    if "function" in obj and isinstance(obj["function"], dict) and set(obj) <= {"function", "type", "id"}:
-        obj = obj["function"]
     if not isinstance(obj.get("name"), str):
         return False
-    if not ({"arguments", "parameters"} & set(obj)):
+    keys = set(obj)
+    if not ({"arguments", "parameters"} & keys) or not keys <= _CALL_KEYS:
         return False
-    return set(obj) <= _CALL_KEYS
+    if "type" in obj and obj["type"] != "function":
+        return False
+    args = obj.get("arguments", obj.get("parameters"))
+    return not _schema_like(args)
 
 
 # ---------------------------------------------------------------------------
@@ -246,50 +274,49 @@ def _inside(spans: list[tuple[int, int]], starts: list[int], pos: int) -> bool:
     return k >= 0 and spans[k][0] < pos < spans[k][1]
 
 
-_THINK_PAIR = re.compile(r"<think>.*?</think>", re.DOTALL)
-_GEMMA_THOUGHT = re.compile(r"<\|channel>thought.*?(?:<channel\|>|$)", re.DOTALL)
+#: Text that never appears in a model's leading reasoning-only prefix but does
+#: appear in code, explanations and tool calls. Its presence before a stray
+#: </think> means the </think> is not a reasoning terminator.
+_NOT_REASONING = re.compile(r"`|<tool_call|<function=|\[TOOL_CALLS\]|<\||<｜|<start_function_call>")
 
 
 def find_think_regions(text: str) -> list[tuple[int, int, int, int]]:
-    """Return reasoning regions as ``(start, end, inner_start, inner_end)``.
+    """Return the leading reasoning block as ``(start, end, inner_start, inner_end)``.
 
-    Handles ``<think>...</think>`` pairs (Qwen3, DeepSeek-R1, QwQ), a closing
-    ``</think>`` with no opening tag (templates that put ``<think>`` in the
-    prompt), an unclosed leading ``<think>``, and Gemma 4's
-    ``<|channel>thought ... <channel|>`` block
-    (https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4).
+    Reasoning models put their reasoning first, before any answer, so only a
+    block at the very start of ``content`` counts (vLLM's qwen3 and
+    deepseek_r1 reasoning parsers split on the same tokens:
+    https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/reasoning/qwen3_reasoning_parser.py
+    https://github.com/vllm-project/vllm/blob/main/vllm/reasoning/deepseek_r1_reasoning_parser.py):
+
+    * ``<think>...</think>`` starting the reply (Qwen3, QwQ, DeepSeek-R1);
+    * an unclosed leading ``<think>`` (the whole reply is reasoning);
+    * a ``</think>`` with no opening tag, when the template put ``<think>`` in
+      the prompt (DeepSeek-R1) - only if nothing before it looks like code,
+      a code span or tool-call markup;
+    * Gemma 4's leading ``<|channel>thought ... <channel|>`` block
+      (https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4).
+
+    ``<think>`` anywhere else (code, inline code, tool arguments, prose) is
+    left alone.
     """
-    regions: list[tuple[int, int, int, int]] = []
-    pairs = _THINK_PAIR.finditer(text) if "</think>" in text else ()
-    for m in pairs:
-        regions.append((m.start(), m.end(), m.start() + len("<think>"), m.end() - len("</think>")))
-    covered = [(a, b) for a, b, _, _ in regions]
-
-    def free(pos: int) -> bool:
-        return not any(a <= pos < b for a, b in covered)
-
-    # A stray </think> before any region: everything before it is reasoning.
+    lead = len(text) - len(text.lstrip())
+    if text.startswith("<think>", lead):
+        inner = lead + len("<think>")
+        close = text.find("</think>", inner)
+        if close == -1:
+            return [(lead, len(text), inner, len(text))]
+        return [(lead, close + len("</think>"), inner, close)]
+    if text.startswith("<|channel>thought", lead):
+        inner = lead + len("<|channel>thought")
+        close = text.find("<channel|>", inner)
+        if close == -1:
+            return [(lead, len(text), inner, len(text))]
+        return [(lead, close + len("<channel|>"), inner, close)]
     close = text.find("</think>")
-    while close != -1 and not free(close):
-        close = text.find("</think>", close + 1)
-    if close != -1:
-        first_open = text.find("<think>")
-        no_open_before = first_open == -1 or first_open > close or not free(first_open)
-        if no_open_before and all(a >= close for a, _ in covered):
-            regions.append((0, close + len("</think>"), 0, close))
-            covered.append((0, close + len("</think>")))
-    # Unclosed leading <think>: the whole rest is reasoning.
-    stripped = len(text) - len(text.lstrip())
-    if text.startswith("<think>", stripped) and free(stripped):
-        regions.append((stripped, len(text), stripped + len("<think>"), len(text)))
-        covered.append((stripped, len(text)))
-    for m in _GEMMA_THOUGHT.finditer(text):
-        if free(m.start()):
-            inner_end = m.end() - (len("<channel|>") if m.group(0).endswith("<channel|>") else 0)
-            regions.append((m.start(), m.end(), m.start() + len("<|channel>thought"), inner_end))
-            covered.append((m.start(), m.end()))
-    regions.sort()
-    return regions
+    if close != -1 and "<think>" not in text[:close] and not _NOT_REASONING.search(text, 0, close):
+        return [(0, close + len("</think>"), 0, close)]
+    return []
 
 
 def mask(text: str, spans: list[tuple[int, int]]) -> str:
@@ -453,7 +480,9 @@ def extract_harmony(text: str, ctx: Context) -> Extraction:
 # ---------------------------------------------------------------------------
 
 _GEMMA_START = re.compile(r"<\|tool_call>|<start_function_call>")
-_GEMMA_END = re.compile(r"<tool_call\|>|<end_function_call>")
+# Some Gemma 4 checkpoints end a call with <turn|> instead of <tool_call|>
+# (vLLM gemma4_utils.py accepts both).
+_GEMMA_END = re.compile(r"<tool_call\|>|<end_function_call>|<turn\|>")
 _GEMMA_HEAD = re.compile(r"\s*call:\s*(" + NAME_CHARS + r")\s*")
 _GEMMA_STRING = re.compile(r"<\|\"\|>(.*?)<\|\"\|>|<escape>(.*?)<escape>", re.DOTALL)
 
@@ -572,15 +601,51 @@ def extract_mistral(text: str, ctx: Context) -> Extraction:
 #   <tool_call>\n<function=f>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>
 # Parameter values are raw text; like vLLM, one leading and one trailing
 # newline is removed and the value is converted using the tool's JSON schema.
+# Values are parsed by structure, like vLLM's parser: a value ends at the
+# </parameter> that is followed by the next <parameter=...> or by the end of
+# the function, and a function ends at the </function> that is followed by
+# </tool_call>, another <function=...> or the end of the reply. So values that
+# contain <tool_call>, <function=...> or even </parameter> text survive.
 # Qwen3-Coder sometimes drops the opening <tool_call> (QwenLM/Qwen3-Coder#475),
 # so a bare <function=...>...</function> is accepted when the name matches.
+#
+# Llama 3.1 custom-tool function tags (Meta's prompt format page,
+# https://dev.meta.ai/llama/docs/model-cards-and-prompt-formats/llama3_1):
+#   <function=spotify_trending_songs>{"n": "5"}</function>
+# share the <function=NAME> opener; a JSON object body selects this format.
 # ---------------------------------------------------------------------------
 
 _TC_OPEN = "<tool_call>"
 _TC_CLOSE = "</tool_call>"
-_XML_FUNC = re.compile(r"<function=([^>\n]+)>(.*?)(</function>|(?=<function=)|$)", re.DOTALL)
-_XML_PARAM = re.compile(r"<parameter=([^>\n]+)>(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)", re.DOTALL)
-_BARE_FUNC = re.compile(r"<function=([^>\n]+)>(.*?)</function>(\s*</tool_call>)?", re.DOTALL)
+_FUNC_OPEN = re.compile(r"<function=([^>\n]+)>")
+_FUNC_END = re.compile(r"</function>(?=[ \t\r\n]*(?:</tool_call>|<function=|<tool_call>|<\|eom_id\|>|<\|eot_id\|>|$))")
+_PARAM_OPEN = re.compile(r"<parameter=([^>\n]+)>")
+_PARAM_CLOSE = "</parameter>"
+_NEXT_PARAM_LINE = re.compile(r"\n[ \t]*<parameter=")
+_WS = " \t\r\n"
+
+
+def _first_end_after(ends: list[re.Match[str]], pos: int) -> re.Match[str] | None:
+    k = _bisect_matches(ends, pos)
+    return ends[k] if k < len(ends) else None
+
+
+def _bisect_matches(ends: list[re.Match[str]], pos: int) -> int:
+    lo, hi = 0, len(ends)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if ends[mid].start() < pos:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def _skip_ws(text: str, i: int, limit: int | None = None) -> int:
+    limit = len(text) if limit is None else limit
+    while i < limit and text[i] in _WS:
+        i += 1
+    return i
 
 
 def _xml_value(raw: str, prop: Any, repairs: list[str]) -> Any:
@@ -623,22 +688,78 @@ def _xml_value(raw: str, prop: Any, repairs: list[str]) -> Any:
     return raw  # leave as text; schema validation reports the mismatch
 
 
-def _parse_xml_function(
-    name_raw: str, body: str, closed: bool, ctx: Context, repairs: list[str]
-) -> tuple[str, dict[str, Any]]:
-    resolved = _resolve(name_raw.strip(), ctx)
-    if not closed and not ctx.allow_truncated:
-        raise _Bad("tool call was cut off (no </function>)")
+def _xml_params(text: str, start: int, stop: int, props: dict[str, Any], repairs: list[str]) -> dict[str, Any]:
+    """Parse ``<parameter=K>V</parameter>`` pairs in ``text[start:stop]`` by structure."""
+    args: dict[str, Any] = {}
+    i = _skip_ws(text, start, stop)
+    while i < stop:
+        m = _PARAM_OPEN.match(text, i, stop)
+        if not m:
+            raise _Bad(f"unexpected text inside <function=...>: {text[i : min(stop, i + 40)]!r}")
+        key = m.group(1).strip()
+        value_start = m.end()
+        value_end = next_i = -1
+        j = value_start
+        while True:
+            j = text.find(_PARAM_CLOSE, j, stop)
+            if j == -1:
+                break
+            k = _skip_ws(text, j + len(_PARAM_CLOSE), stop)
+            if k >= stop or _PARAM_OPEN.match(text, k, stop):
+                value_end, next_i = j, k
+                break
+            j += 1
+        if value_end == -1:
+            # vLLM tolerates a missing </parameter>: the value runs to the next
+            # parameter that starts a line, or to the end of the function.
+            nxt = _NEXT_PARAM_LINE.search(text, value_start, stop)
+            value_end = nxt.start() + 1 if nxt else stop
+            if text.find(_PARAM_CLOSE, value_start, value_end) != -1:
+                raise _Bad("unexpected text after </parameter>")
+            next_i = _skip_ws(text, value_end, stop)
+            repairs.append("missing </parameter>")
+        args[key] = _xml_value(text[value_start:value_end], props.get(key), repairs)
+        i = next_i
+    return args
+
+
+def _function_block(
+    text: str, i: int, ctx: Context, repairs: list[str], ends: list[re.Match[str]] | None = None
+) -> tuple[str, str, dict[str, Any], int]:
+    """Parse one ``<function=NAME>...</function>`` starting at ``i``.
+
+    Returns ``(fmt, name, args, end)``. The body is either Qwen3-Coder XML
+    parameters or (Llama 3.1 function tags) one JSON object.
+    """
+    m = _FUNC_OPEN.match(text, i)
+    if not m:
+        raise _Bad("expected <function=NAME>")
+    resolved = _resolve(m.group(1).strip(), ctx)
+    body_start = m.end()
+    fe = _first_end_after(ends, body_start) if ends is not None else _FUNC_END.search(text, body_start)
+    if fe:
+        body_end, end = fe.start(), fe.end()
+    else:
+        close = text.find(_TC_CLOSE, body_start)
+        body_end = end = close if close != -1 else len(text)
+        if text.find("</function>", body_start, body_end) != -1:
+            raise _Bad("unexpected text after </function>")
+        if not ctx.allow_truncated:
+            raise _Bad("tool call was cut off (no </function>)")
+        repairs.append("missing </function>")
+    lead = _skip_ws(text, body_start, body_end)
+    if lead < body_end and text[lead] == "{":
+        try:
+            value, after, fixed = parse_prefix(text, lead, allow_truncated=False)
+        except JSONRepairError as exc:
+            raise _Bad(f"function arguments are not valid JSON ({exc})") from None
+        if _skip_ws(text, after, body_end) != body_end:
+            raise _Bad("unexpected text after the JSON arguments in <function=...>")
+        repairs.extend(fixed)
+        return "llama_function_tag", resolved, _parse_args(value, ctx, repairs), end
     props = ctx.tools.schema(resolved).get("properties")
     props = props if isinstance(props, dict) else {}
-    args: dict[str, Any] = {}
-    leftover = _XML_PARAM.sub("", body).strip()
-    if leftover:
-        raise _Bad(f"unexpected text inside <function=...>: {leftover[:40]!r}")
-    for pm in _XML_PARAM.finditer(body):
-        key = pm.group(1).strip()
-        args[key] = _xml_value(pm.group(2), props.get(key), repairs)
-    return resolved, args
+    return "qwen3_coder_xml", resolved, _xml_params(text, body_start, body_end, props, repairs), end
 
 
 def _parse_json_sequence(
@@ -686,6 +807,7 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
         k = bisect.bisect_left(positions, at)
         return positions[k] if k < len(positions) else -1
 
+    func_ends = list(_FUNC_END.finditer(text)) if "</function>" in text else []
     pos = opens[0] if opens else -1
     while pos != -1:
         body_start = pos + len(_TC_OPEN)
@@ -697,19 +819,24 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
         else:
             body, end = text[body_start : nxt if nxt != -1 else len(text)], nxt if nxt != -1 else len(text)
         repairs: list[str] = []
-        lead = body.lstrip()
+        lead_i = _skip_ws(text, body_start)
         try:
-            if lead.startswith("<function="):
-                found = list(_XML_FUNC.finditer(body))
-                outside = _XML_FUNC.sub("", body).strip()
-                if outside:
-                    raise _Bad(f"unexpected text inside <tool_call>: {outside[:40]!r}")
-                parsed = [
-                    _parse_xml_function(f.group(1), f.group(2), bool(f.group(3)) or closed_tag, ctx, repairs)
-                    for f in found
-                ]
-                fmt = "qwen3_coder_xml"
-            elif lead[:1] in ("{", "[", "`"):
+            if text.startswith("<function=", lead_i):
+                # Structural parse: values may contain <tool_call> or
+                # <function=...> text, so the first </tool_call> is not trusted.
+                parsed = []
+                i = lead_i
+                while text.startswith("<function=", i):
+                    fmt, name, args, i = _function_block(text, i, ctx, repairs, func_ends)
+                    parsed.append((name, args))
+                    i = _skip_ws(text, i)
+                if text.startswith(_TC_CLOSE, i):
+                    end = i + len(_TC_CLOSE)
+                elif i >= len(text) or text.startswith(_TC_OPEN, i):
+                    end = i
+                else:
+                    raise _Bad(f"unexpected text after </function>: {text[i : i + 40]!r}")
+            elif text[lead_i : lead_i + 1] in ("{", "[", "`"):
                 fmt = "hermes"
                 try:
                     if not closed_tag and not ctx.allow_truncated:
@@ -718,24 +845,16 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
                 except _Bad as first:
                     # An argument string may itself contain "</tool_call>" (for
                     # example a file being written). Parse the JSON from the
-                    # opening tag and accept it if a closing tag follows.
+                    # opening tag and accept it only if a closing tag follows.
                     retry: list[str] = []
                     try:
                         parsed, after = _parse_json_sequence(text, ctx, retry, stop_at_text=True, start=body_start)
                     except _Bad:
                         raise first from None
-                    k = after
-                    while k < len(text) and text[k] in " \t\r\n":
-                        k += 1
-                    if text.startswith(_TC_CLOSE, k):
-                        end = k + len(_TC_CLOSE)
-                    elif not closed_tag and parsed:
-                        # <tool_call>{complete call} followed by prose and no
-                        # closing tag: the prose stays as content.
-                        end = after
-                        retry.append("missing </tool_call>")
-                    else:
+                    k = _skip_ws(text, after)
+                    if not text.startswith(_TC_CLOSE, k):
                         raise first from None
+                    end = k + len(_TC_CLOSE)
                     repairs = retry
             else:
                 # Prose that mentions the tag ("wrap calls in <tool_call> tags"):
@@ -748,19 +867,32 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
             out.failures.append(Failure("tool_call_tag", pos, str(exc)))
         consumed.append((pos, end))
         pos = next_at(opens, max(end, body_start))
-    # Bare <function=...> blocks outside any <tool_call> (missing opening tag).
-    bare = _BARE_FUNC.finditer(text) if "</function>" in text else ()
-    for m in bare:
-        if any(a <= m.start() < b for a, b in consumed):
+    # <function=...> blocks outside any <tool_call>: Qwen3-Coder with the
+    # opening tag missing, or Llama 3.1 function tags.
+    starts = list(_FUNC_OPEN.finditer(text)) if func_ends else []
+    consumed_starts = [a for a, _ in consumed]
+    bare_until = 0
+    for m in starts:
+        k = bisect.bisect_right(consumed_starts, m.start()) - 1
+        if (k >= 0 and consumed[k][0] <= m.start() < consumed[k][1]) or m.start() < bare_until:
             continue
         if ctx.tools.resolve(m.group(1).strip()) is None:
             continue  # weak evidence without the wrapper: ignore, do not flag
-        repairs = ["missing <tool_call> wrapper"]
+        repairs = []
         try:
-            name, args = _parse_xml_function(m.group(1), m.group(2), True, ctx, repairs)
-            out.calls.append(Call("qwen3_coder_xml", name, args, m.start(), m.end(), repairs))
+            if _first_end_after(func_ends, m.end()) is None:
+                continue  # unclosed and unwrapped: not confident it is a call
+            fmt, name, args, end = _function_block(text, m.start(), ctx, repairs, func_ends)
+            k = _skip_ws(text, end)
+            if text.startswith(_TC_CLOSE, k):
+                end = k + len(_TC_CLOSE)
+            if fmt == "qwen3_coder_xml":
+                repairs.insert(0, "missing <tool_call> wrapper")
+            out.calls.append(Call(fmt, name, args, m.start(), end, repairs))
+            bare_until = end
         except _Bad as exc:
-            out.failures.append(Failure("qwen3_coder_xml", m.start(), str(exc)))
+            out.failures.append(Failure("function_tag", m.start(), str(exc)))
+            bare_until = m.end()
     out.calls.sort(key=lambda c: c.start)
     return out
 
@@ -808,10 +940,9 @@ def extract_python_tag(text: str, ctx: Context) -> Extraction:
 # ---------------------------------------------------------------------------
 # 7. Fenced JSON: ```json {"name": ..., "arguments": ...} ``` and ```tool_call
 # Not a model's official format; a common fallback when a model is prompted
-# with tools but has no native tool tokens. Rules to avoid false positives:
-# ```tool_call / ```tool / ```function_call fences are always tool calls;
-# ```json (or unlabelled) fences only count when every fence in the reply is a
-# tool call and nothing but whitespace follows the last one.
+# with tools but has no native tool tokens. To avoid turning examples into
+# calls, the fence must be the entire reply (no prose before or after), and a
+# ```json payload must have exactly the call shape (see _looks_like_call).
 # ---------------------------------------------------------------------------
 
 _TOOL_FENCE_LANGS = {"tool_call", "tool_calls", "tool", "function_call", "tool_code"}
@@ -820,50 +951,42 @@ _JSON_FENCE_LANGS = {"json", "jsonc", "json5", ""}
 
 def extract_fenced(text: str, ctx: Context) -> Extraction:
     out = Extraction()
+    stripped = text.strip()
+    if not stripped.startswith(("```", "~~~")):
+        return out
     fences = find_fences(text)
-    candidates: list[tuple[Fence, list[tuple[str, dict[str, Any]]], list[str]]] = []
-    any_plain_json_call = False
-    for f in fences:
-        if f.lang not in _TOOL_FENCE_LANGS and f.lang not in _JSON_FENCE_LANGS:
-            continue
-        inner = text[f.inner_start : f.inner_end]
-        repairs: list[str] = []
-        if f.lang in _TOOL_FENCE_LANGS:
-            try:
-                parsed, _ = _parse_json_sequence(inner, ctx, repairs)
-                candidates.append((f, parsed, repairs))
-            except _Bad as exc:
-                out.failures.append(Failure("fenced_json", f.start, str(exc)))
-            continue
+    if len(fences) != 1:
+        return out
+    f = fences[0]
+    start = text.find(stripped)
+    if f.start != start or f.end != start + len(stripped):
+        return out  # prose before or after the block: an explanation
+    inner = text[f.inner_start : f.inner_end]
+    repairs: list[str] = []
+    if f.lang in _TOOL_FENCE_LANGS:
+        try:
+            parsed, _ = _parse_json_sequence(inner, ctx, repairs)
+        except _Bad as exc:
+            out.failures.append(Failure("fenced_json", f.start, str(exc)))
+            return out
+    elif f.lang in _JSON_FENCE_LANGS:
         try:
             value, fixed = loads(inner.strip(), allow_truncated=False)
         except JSONRepairError:
-            continue
+            return out
         items = value if isinstance(value, list) else [value]
         if not items or not all(_looks_like_call(o) for o in items):
-            continue
+            return out
         try:
             parsed = [_call_from_obj(o, ctx, repairs) for o in items]
         except _Bad as exc:
             out.failures.append(Failure("fenced_json", f.start, str(exc)))
-            continue
+            return out
         repairs.extend(fixed)
-        candidates.append((f, parsed, repairs))
-        any_plain_json_call = True
-    if any_plain_json_call:
-        accepted = {id(f) for f, _, _ in candidates}
-        all_fences_are_calls = all(id(f) in accepted for f in fences)
-        last_end = max(f.end for f, _, _ in candidates)
-        if not all_fences_are_calls or text[last_end:].strip():
-            # Looks like an example in an explanation; keep only explicit
-            # ```tool_call fences.
-            candidates = [c for c in candidates if c[0].lang in _TOOL_FENCE_LANGS]
-            out.failures = [
-                x for x in out.failures if any(f.start == x.start and f.lang in _TOOL_FENCE_LANGS for f in fences)
-            ]
-    for f, parsed, repairs in candidates:
-        for k, (name, args) in enumerate(parsed):
-            out.calls.append(Call("fenced_json", name, args, f.start if k == 0 else f.end, f.end, list(repairs)))
+    else:
+        return out
+    for k, (name, args) in enumerate(parsed):
+        out.calls.append(Call("fenced_json", name, args, f.start if k == 0 else f.end, f.end, list(repairs)))
     return out
 
 
@@ -1000,47 +1123,79 @@ TAGGED = (
 WHOLE = (extract_fenced, extract_bare_json, extract_pythonic)
 
 
+_END_TOKENS = re.compile(
+    r"<\|im_end\|>|<\|endoftext\|>|</s>|<\|eot_id\|>|<\|eom_id\|>|<\|end\|>|<\|return\|>|<\|call\|>"
+    r"|<end_of_turn>|<turn\|>|<｜end▁of▁sentence｜>"
+)
+_SENTENCE_END = ".!?:。：！？"
+
+
 def _filter_code(text: str, ex: Extraction) -> Extraction:
-    """Drop calls/failures inside inline code or inside mixed code fences."""
+    """Drop calls/failures inside inline code or any fenced code block.
+
+    Calls shown inside code are examples, never calls (fenced JSON that is
+    the whole reply is handled by ``extract_fenced``).
+    """
     call_spans = [(c.start, c.end) for c in ex.calls]
     fences = find_fences(text, skip=call_spans)
     fence_starts = [f.inner_start for f in fences]
     # Backticks inside a call's own text must not open or close a code span.
     code_spans = inline_code_spans(mask(text, call_spans))
     code_starts = [a for a, _ in code_spans]
-    kept = Extraction(extra_spans=list(ex.extra_spans), cleanups=list(ex.cleanups))
 
-    def fence_of(pos: int) -> Fence | None:
+    def in_code(pos: int) -> bool:
+        if _inside(code_spans, code_starts, pos):
+            return True
         k = bisect.bisect_right(fence_starts, pos) - 1
-        if k >= 0 and fences[k].inner_start <= pos < fences[k].inner_end:
-            return fences[k]
-        return None
+        return k >= 0 and fences[k].start <= pos < fences[k].end
 
-    by_fence: dict[int, list[Call]] = {}
-    for c in ex.calls:
-        if _inside(code_spans, code_starts, c.start):
-            continue
-        f = fence_of(c.start)
-        if f is None:
-            kept.calls.append(c)
-        else:
-            by_fence.setdefault(f.start, []).append(c)
-    for f in fences:
-        calls = by_fence.get(f.start)
-        if not calls:
-            continue
-        inner = mask(
-            text[f.inner_start : f.inner_end], [(c.start - f.inner_start, c.end - f.inner_start) for c in calls]
-        )
-        if not inner.strip():
-            kept.calls.extend(calls)
-            kept.extra_spans.append((f.start, f.end))
-    for fl in ex.failures:
-        if _inside(code_spans, code_starts, fl.start) or fence_of(fl.start) is not None:
-            continue
-        kept.failures.append(fl)
-    kept.calls.sort(key=lambda c: c.start)
+    kept = Extraction(extra_spans=list(ex.extra_spans), cleanups=list(ex.cleanups))
+    kept.calls = [c for c in ex.calls if not in_code(c.start)]
+    kept.failures = [f for f in ex.failures if not in_code(f.start)]
     return kept
+
+
+def _clean(text: str, ex: Extraction) -> str:
+    for clean in ex.cleanups:
+        text = clean(text)
+    return _END_TOKENS.sub("", text)
+
+
+def _starts_cleanly(text: str, pos: int, ex: Extraction, window: int | None = None) -> bool:
+    """A call must start the reply, a line, or follow the end of a sentence.
+
+    Rejects markup quoted mid-sentence ("Qwen emits <tool_call>... and ...").
+    ``window`` bounds the look-back (used for failures, to stay linear).
+    """
+    lo = 0 if window is None else max(0, pos - window)
+    before = _clean(text[lo:pos], ex).rstrip(" \t")
+    return not before.strip() or before[-1] == "\n" or before[-1] in _SENTENCE_END
+
+
+def _filter_position(text: str, ex: Extraction) -> Extraction:
+    """Keep the calls only if they form the end of the reply.
+
+    Real tool calls end a model turn: only whitespace or end-of-turn tokens
+    may follow, and only whitespace may separate calls. Anything else means
+    the markup is part of an explanation, so nothing is converted.
+    """
+    # A failure right after a parsed call (e.g. a second <tool_call> naming an
+    # unknown tool) still starts cleanly: mask the calls before looking back.
+    masked = mask(text, [(c.start, c.end) for c in ex.calls]) if ex.failures else text
+    failures = [f for f in ex.failures if _starts_cleanly(masked, f.start, ex, window=512)]
+    if not ex.calls:
+        return Extraction(failures=failures, cleanups=ex.cleanups)
+    spans = sorted((c.start, c.end) for c in ex.calls if c.end > c.start)
+    ok = _starts_cleanly(text, spans[0][0], ex)
+    for (_, prev_end), (nxt_start, _) in itertools.pairwise(spans):
+        if nxt_start > prev_end and _clean(text[prev_end:nxt_start], ex).strip():
+            ok = False
+    last_end = max(b for _, b in spans)
+    if _clean(text[last_end:], ex).strip():
+        ok = False
+    if not ok:
+        return Extraction(failures=failures, cleanups=ex.cleanups)
+    return Extraction(calls=ex.calls, failures=failures, extra_spans=ex.extra_spans, cleanups=ex.cleanups)
 
 
 def extract_tagged(text: str, ctx: Context) -> Extraction:
@@ -1048,7 +1203,7 @@ def extract_tagged(text: str, ctx: Context) -> Extraction:
     for fn in TAGGED:
         ex = fn(text, ctx)
         if ex:
-            ex = _filter_code(text, ex)
+            ex = _filter_position(text, _filter_code(text, ex))
             if ex:
                 return ex
     return Extraction()
@@ -1059,7 +1214,7 @@ def extract(text: str, ctx: Context) -> Extraction:
     if not text or not ctx.tools:
         return Extraction()
     ex = extract_tagged(text, ctx)
-    if ex:
+    if ex or not ctx.allow_whole:
         return ex
     for fn in WHOLE:
         ex = fn(text, ctx)

@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import select
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -87,7 +89,7 @@ SCENARIOS: dict[str, dict[str, Any]] = {
     "fenced": {
         "message": {
             "role": "assistant",
-            "content": 'Reading it now.\n```json\n{"name": "read_file", "arguments": {"path": "src/app.py"}}\n```',
+            "content": '```json\n{"name": "read_file", "arguments": {"path": "src/app.py"}}\n```',
         }
     },
     "deepseek-v31": {
@@ -164,6 +166,8 @@ class FakeUpstream(ThreadingHTTPServer):
     def __init__(self, port: int) -> None:
         super().__init__(("127.0.0.1", port), _Handler)
         self.requests: list[dict[str, Any]] = []
+        #: (model, "finished" | "aborted") for the slow scenarios
+        self.events: list[tuple[str, str]] = []
         self.counters: dict[str, int] = {}
         self.lock = threading.Lock()
 
@@ -175,6 +179,7 @@ class FakeUpstream(ThreadingHTTPServer):
         with self.lock:
             self.requests.clear()
             self.counters.clear()
+            self.events.clear()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -201,11 +206,35 @@ class _Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("content-length") or 0)
         return self.rfile.read(n) if n else b""
 
+    def _client_gone(self, seconds: float) -> bool:
+        """Wait up to ``seconds``; True as soon as the client closes the connection."""
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            readable, _, _ = select.select([self.connection], [], [], 0.05)
+            if readable:
+                try:
+                    if self.connection.recv(1, socket.MSG_PEEK) == b"":
+                        return True
+                except OSError:
+                    return True
+        return False
+
+    def do_DELETE(self) -> None:
+        raw = self._body()
+        self._json(200, {"method": "DELETE", "path": self.path, "body": raw.decode()})
+
     def do_GET(self) -> None:
+        if self.path.startswith("/cookie"):
+            self._json(200, {"ok": True}, extra={"set-cookie": "session=abc123; Path=/"})
+            return
+        if self.path.startswith("/echo"):
+            raw = self._body()
+            self._json(
+                200, {"method": "GET", "path": self.path, "headers": dict(self.headers.items()), "body": raw.decode()}
+            )
+            return
         if self.path.startswith("/v1/models"):
             self._json(200, {"object": "list", "data": [{"id": m, "object": "model"} for m in SCENARIOS]})
-        elif self.path.startswith("/echo"):
-            self._json(200, {"method": "GET", "path": self.path, "headers": dict(self.headers.items())})
         elif self.path.startswith("/gzip"):
             body = gzip.compress(json.dumps({"compressed": True}).encode())
             self._send(200, body, extra={"content-encoding": "gzip"})
@@ -241,9 +270,27 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if model == "slow":
             time.sleep(3)
+        if model == "slow-500":
+            time.sleep(1.5)
+            self._json(500, {"error": {"message": "model crashed late", "type": "server_error"}})
+            return
+        if model == "slow-cancel":
+            gone = self._client_gone(3)
+            with self.server.lock:
+                self.server.events.append((model, "aborted" if gone else "finished"))
+            if gone:
+                return
+        if model == "stream-slow":
+            self._slow_stream(model)
+            return
         if model == "gzip-hermes":
             body = gzip.compress(json.dumps(completion(model, SCENARIOS["hermes"]["message"])).encode())
             self._send(200, body, extra={"content-encoding": "gzip"})
+            return
+        if model == "plain-compact":
+            # compact separators and \u escapes: only a byte-for-byte relay keeps them
+            msg = {"role": "assistant", "content": "Caf\u00e9 is spelled with an accent."}
+            self._send(200, json.dumps(completion(model, msg), separators=(",", ":")).encode())
             return
         if model == "empty-then-call":
             msg = {"role": "assistant", "content": ""} if count == 1 else SCENARIOS["hermes"]["message"]
@@ -256,6 +303,25 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(
             200, completion(model, json.loads(json.dumps(scenario["message"])), scenario.get("finish_reason", "stop"))
         )
+
+    def _slow_stream(self, model: str) -> None:
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        try:
+            for i in range(30):
+                chunk = {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": f"{i} "}}]}
+                self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                self.wfile.flush()
+                if self._client_gone(0.1):
+                    raise BrokenPipeError
+            self.wfile.write(b"data: [DONE]\n\n")
+            outcome = "finished"
+        except (BrokenPipeError, ConnectionResetError):
+            outcome = "aborted"
+        self.close_connection = True
+        with self.server.lock:
+            self.server.events.append((model, outcome))
 
     def _stream(self, model: str, text: str) -> None:
         chunks = []

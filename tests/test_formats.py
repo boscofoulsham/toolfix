@@ -100,22 +100,21 @@ def test_empty_or_prose_tool_call_block_is_neither_call_nor_failure():
 def test_closing_tag_inside_an_argument_string():
     text = (
         'Writing docs.\n<tool_call>{"name": "write_file", "arguments": {"path": "d.md", '
-        '"content": "Calls end with </tool_call> in Hermes."}}</tool_call>\nDone.'
+        '"content": "Calls end with </tool_call> in Hermes."}}</tool_call>'
     )
     ex, calls = run(text)
     assert calls == [("write_file", {"path": "d.md", "content": "Calls end with </tool_call> in Hermes."})]
-    assert remaining(text, ex) == "Writing docs.\n\nDone."
+    assert remaining(text, ex) == "Writing docs."
+    # prose after the call: it is part of an explanation, not converted
+    assert run(text + "\nDone.")[1] == []
     # a closing tag in the string with junk (not a closing tag) after the JSON stays a failure
     assert run('<tool_call>{"name": "write_file", "arguments": {"content": "a </tool_call> b"}} trailing')[0].failures
 
 
-def test_unclosed_tool_call_followed_by_prose():
+def test_unclosed_tool_call_followed_by_prose_is_not_converted():
     text = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}\nI will wait for the result.'
-    ex, calls = run(text)
-    assert calls == [("read_file", {"path": "a"})]
-    assert remaining(text, ex) == "I will wait for the result."
-    # finish_reason=length: still fine, the JSON itself is complete
-    assert run(text, allow_truncated=False)[1] == [("read_file", {"path": "a"})]
+    _, calls = run(text)
+    assert calls == []
 
 
 def test_nan_is_not_json():
@@ -126,7 +125,7 @@ def test_nan_is_not_json():
 def test_backticks_inside_call_arguments_do_not_hide_it():
     text = '<tool_call>{"name": "run_command", "arguments": {"command": "echo `date` > out.txt"}}</tool_call>'
     assert run(text)[1] == [("run_command", {"command": "echo `date` > out.txt"})]
-    text = 'Run `this` then <tool_call>{"name": "run_command", "arguments": {"command": "ls"}}</tool_call>'
+    text = 'Run `this` first.\n<tool_call>{"name": "run_command", "arguments": {"command": "ls"}}</tool_call>'
     assert run(text)[1] == [("run_command", {"command": "ls"})]
 
 
@@ -274,17 +273,33 @@ def test_python_tag():
 # -- 5. fenced JSON --------------------------------------------------------------
 
 
-def test_fenced_json_tool_call():
-    text = 'I will read it.\n```json\n{"name": "read_file", "arguments": {"path": "a.py"}}\n```\n'
+def test_fenced_json_tool_call_when_it_is_the_whole_reply():
+    text = '\n```json\n{"name": "read_file", "arguments": {"path": "a.py"}}\n```\n'
     ex, calls = run(text)
     assert calls == [("read_file", {"path": "a.py"})]
     assert ex.formats == ["fenced_json"]
+    # any prose around the block makes it an example (review H2)
+    assert not run("I will read it.\n" + text)[0]
+    assert not run(text + "That is how the agent reads a file.")[0]
 
 
-def test_fenced_tool_call_language_is_always_a_call():
-    text = '```tool_call\n{"name": "read_file", "arguments": {"path": "a.py"}}\n```\nThen I will summarise.'
+def test_fenced_tool_call_language():
+    text = '```tool_call\n{"name": "read_file", "arguments": {"path": "a.py"}}\n```'
     assert run(text)[1] == [("read_file", {"path": "a.py"})]
+    assert not run(text + "\nThen I will summarise.")[0]
     assert run("```tool_call\n{oops\n```")[0].failures
+
+
+def test_tool_definitions_are_never_calls():
+    definition = '{"type": "function", "function": {"name": "run_command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}'
+    assert not run(definition)[0].calls
+    assert not run("```json\n" + definition + "\n```")[0].calls
+    schema_args = '{"name": "run_command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}'
+    assert not run(schema_args)[0].calls
+    assert not run('{"name": "read_file", "description": "Read a file", "parameters": {"path": "a"}}')[0].calls
+    # inside tags it is a malformed call: reported, never converted
+    ex, calls = run("<tool_call>" + schema_args + "</tool_call>")
+    assert calls == [] and "JSON Schema" in ex.failures[0].reason
 
 
 def test_fenced_json_example_followed_by_prose_is_not_a_call():
@@ -419,8 +434,31 @@ def test_think_regions():
     gemma = "<|channel>thought\nhmm<channel|>Done"
     ((a, b, i, j),) = find_think_regions(gemma)
     assert gemma[a:b] == "<|channel>thought\nhmm<channel|>" and gemma[i:j] == "\nhmm"
+    # only the leading block counts; later think tags are content (review H1)
     text = "x</think>y<think>z</think>"
-    assert [(a, b) for a, b, _, _ in find_think_regions(text)] == [(0, 9), (10, 26)]
+    assert [(a, b) for a, b, _, _ in find_think_regions(text)] == [(0, 9)]
+    assert find_think_regions("<think>a</think>b<think>c</think>") == [(0, 16, 7, 8)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Qwen3 wraps its reasoning in `<think>` and `</think>` tags, so strip them.",
+        'Use this:\n```python\nanswer = text.split("</think>")[-1].strip()\n```\nThat keeps the answer.',
+        'Here:\n```python\nre.sub(r"<think>.*?</think>", "", text)\n```',
+        "<tool_call>\n<function=write_file>\n<parameter=content>\nx.split('</think>')\n</parameter>\n</function>\n</tool_call>",
+        '<tool_call>{"name": "write_file", "arguments": {"content": "a </think> b"}}</tool_call>',
+        '[TOOL_CALLS]write_file[ARGS]{"content": "</think>"}',
+        "The tag </think> ends reasoning; `</think>` too.",
+    ],
+)
+def test_think_tags_in_code_calls_or_prose_are_not_reasoning(text):
+    regions = find_think_regions(text)
+    assert regions == [] or text.startswith("The tag")
+    if text.startswith("The tag"):
+        # plain prose before a stray </think> is indistinguishable from
+        # reasoning when the template put <think> in the prompt
+        assert regions == [(0, 16, 0, 8)]
 
 
 def test_fences():
@@ -454,13 +492,77 @@ def test_no_false_positives(text):
     assert ex.failures == []
 
 
-def test_call_inside_a_code_fence_alone_is_accepted():
-    text = 'Calling now:\n```xml\n<tool_call>\n{"name": "read_file", "arguments": {"path": "a"}}\n</tool_call>\n```'
+def test_call_inside_a_code_fence_is_an_example():
+    text = 'Qwen2.5 writes calls like this:\n```xml\n<tool_call>\n{"name": "read_file", "arguments": {"path": "a"}}\n</tool_call>\n```'
     ex, calls = run(text)
-    assert calls == [("read_file", {"path": "a"})]
-    assert ex.extra_spans  # the whole fence is removed
+    assert calls == [] and ex.failures == []
+    text = '```xml\n<tool_call>\n{"name": "read_file", "arguments": {"path": "a"}}\n</tool_call>\n```'
+    assert not run(text)[0]
 
 
 def test_no_tools_means_no_extraction():
     ex = extract('<tool_call>{"name": "read_file", "arguments": {}}</tool_call>', Context(ToolIndex([])))
     assert not ex
+
+
+def test_unknown_tool_next_to_a_known_one_is_unparsed():
+    text = (
+        '<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>'
+        '<tool_call>{"name": "nuke", "arguments": {}}</tool_call>'
+    )
+    ex, calls = run(text)
+    assert calls == [] and "nuke" in ex.failures[0].reason
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Qwen emits calls as <tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}</tool_call> and vLLM converts them.',
+        'Mistral answers with [TOOL_CALLS][{"name": "read_file", "arguments": {"path": "a.py"}}] when it wants a tool.',
+        'Llama starts a call with <|python_tag|>{"name": "read_file", "parameters": {"path": "a.py"}} and ends with <|eom_id|>.',
+        "Qwen3-Coder uses <function=read_file><parameter=path>a.py</parameter></function> inside tags.",
+        '- Hermes: <tool_call>{"name": "read_file", "arguments": {"path": "x"}}</tool_call>\n- Llama: JSON\nBoth work.',
+        'Gemma writes <|tool_call>call:read_file{path:<|"|>a<|"|>}<tool_call|> in its replies.',
+        "DeepSeek uses <｜tool▁call▁begin｜>read_file<｜tool▁sep｜>{}<｜tool▁call▁end｜> tokens here.",
+    ],
+)
+def test_markup_quoted_in_prose_is_not_a_call(text):
+    ex, calls = run(text)
+    assert calls == [] and ex.failures == []
+
+
+# -- review round 1 regressions ------------------------------------------------
+
+
+def test_qwen_xml_values_with_nested_markup_round_trip():
+    # review M3: a value containing <tool_call>, <function=...> or </parameter>
+    content = (
+        'see <tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>\n'
+        "and `<function=read_file>` and </parameter> mid-text"
+    )
+    text = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n"
+        f"<parameter=content>\n{content}\n</parameter>\n</function>\n</tool_call>"
+    )
+    ex, calls = run(text)
+    assert calls == [("write_file", {"path": "README.md", "content": content})]
+    assert remaining(text, ex) == ""
+
+
+def test_llama_function_tag_format():
+    # review M4: Meta's documented <function=NAME>{json}</function>
+    ex, calls = run('<function=read_file>{"path": "a.py", "max_lines": 3}</function><|eom_id|>')
+    assert calls == [("read_file", {"path": "a.py", "max_lines": 3})]
+    assert ex.formats == ["llama_function_tag"]
+    assert run('<function=read_file>{"path": </function>')[0].failures
+
+
+def test_gemma_turn_end_token():
+    # review L1
+    assert run('<|tool_call>call:read_file{path:<|"|>a.py<|"|>}<turn|>')[1] == [("read_file", {"path": "a.py"})]
+
+
+def test_truncated_number_in_call_is_refused():
+    # review L5
+    ex, calls = run('<tool_call>{"name": "run_command", "arguments": {"command": "sleep", "timeout_seconds": 1')
+    assert calls == [] and ex.failures

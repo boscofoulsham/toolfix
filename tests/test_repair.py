@@ -256,3 +256,41 @@ def test_non_string_content_is_ignored():
 def test_message_not_a_dict():
     resp = {"choices": [{"index": 0, "message": "oops"}]}
     assert repair_response(request(), resp).status == "unchanged"
+
+
+# -- review round 1 regressions ------------------------------------------------
+
+
+def test_think_text_inside_tool_arguments_round_trips():
+    # review H1: think-stripping must never touch tool-call arguments
+    xml = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\nstrip.py\n</parameter>\n<parameter=content>\n"
+        "def strip(t):\n    return t.split('</think>')[-1]\n</parameter>\n</function>\n</tool_call>"
+    )
+    out = repair_response(request(), response(xml))
+    assert calls_of(out.response) == [
+        ("write_file", {"path": "strip.py", "content": "def strip(t):\n    return t.split('</think>')[-1]"})
+    ]
+    hermes = '<tool_call>\n{"name": "write_file", "arguments": {"path": "s.py", "content": "x = t.split(\'</think>\')[-1]\\n"}}\n</tool_call>'
+    out = repair_response(request(), response(hermes))
+    assert calls_of(out.response) == [("write_file", {"path": "s.py", "content": "x = t.split('</think>')[-1]\n"})]
+
+
+def test_think_text_in_code_is_content():
+    for text in (
+        "Qwen3 wraps reasoning in `<think>` and `</think>` tags.",
+        'Use this:\n```python\nanswer = text.split("</think>")[-1]\n```\nDone.',
+    ):
+        resp = response(text)
+        out = repair_response(request(), resp)
+        assert out.status == "unchanged" and out.response is resp
+
+
+def test_rm_rf_example_is_not_executed():
+    # review H2
+    text = (
+        "If you want the agent to clean the build folder, it would send this call:\n\n"
+        '```json\n{"name": "run_command", "arguments": {"command": "rm -rf build/"}}\n```'
+    )
+    out = repair_response(request(), response(text))
+    assert out.status == "unchanged"

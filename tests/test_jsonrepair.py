@@ -13,7 +13,8 @@ from toolfix.jsonrepair import JSONRepairError, loads, parse_prefix
         ('{"code": "line1\nline2\tend"}', {"code": "line1\nline2\tend"}, "unescaped control character in string"),
         ('{"re": "\\d+\\.py"}', {"re": "\\d+\\.py"}, "invalid escape kept literally"),
         ('{"a": {"b": 1}', {"a": {"b": 1}}, "missing closing bracket at end of input"),
-        ('{"a": [1, 2', {"a": [1, 2]}, "missing closing bracket at end of input"),
+        ('{"a": [1, "b"', {"a": [1, "b"]}, "missing closing bracket at end of input"),
+        ('{"a": 1, "b": true', {"a": 1, "b": True}, "missing closing bracket at end of input"),
         ('{"a": 1,', {"a": 1}, "missing closing bracket at end of input"),
         ("{'it': 'don\\'t'}", {"it": "don't"}, "single-quoted string"),
     ],
@@ -60,6 +61,13 @@ def test_refuses_to_guess(text):
         return
     with pytest.raises(JSONRepairError):
         loads(text)
+
+
+def test_truncated_number_is_not_completed():
+    # review L5: "timeout_seconds": 1 may have been 120
+    for text in ('{"timeout_seconds": 1', '{"a": [1, 2', '{"r": 0.5', '{"r": 1e'):
+        with pytest.raises(JSONRepairError):
+            loads(text)
 
 
 def test_truncation_can_be_disabled():

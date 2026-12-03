@@ -10,8 +10,8 @@ accepts strict JSON plus the slips open-weight models commonly make:
 * raw newlines, tabs and carriage returns inside strings
 * unknown backslash escapes (kept literally, e.g. ``\\d`` in a regex)
 * missing closing ``}`` / ``]`` at the very end of the text, but only when the
-  text stops right after a complete value (never inside a string, never after
-  a key or a colon), so nothing is invented
+  text stops right after a complete value (never inside a string or a number,
+  never after a key or a colon), so nothing is invented
 
 Every repair is recorded so callers can report what was changed. If the text
 cannot be repaired without guessing, :class:`JSONRepairError` is raised.
@@ -26,6 +26,7 @@ from typing import Any
 __all__ = ["JSONRepairError", "loads", "parse_prefix"]
 
 _NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_TRAILING_NUMBER = re.compile(r"(?<![\w\"'])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d*)?$|[-+]$")
 _IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$\-]*")
 _WS = " \t\r\n"
 _LITERALS = {
@@ -293,6 +294,10 @@ def _close_truncated(text: str, begin: int) -> Any:
     body = text[begin:].rstrip()
     if body.endswith(","):
         body = body[:-1]
+    elif _TRAILING_NUMBER.search(body):
+        # "timeout": 1 may have been "timeout": 120: a number at the very end
+        # is not known to be complete.
+        raise JSONRepairError("input ends inside a number")
     fixed = body + "".join(reversed(stack))
     parser = _Parser(fixed, 0, allow_truncated=False)
     value = parser.value()

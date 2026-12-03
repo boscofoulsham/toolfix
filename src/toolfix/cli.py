@@ -75,6 +75,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--log-content", action="store_true", help="log model output before/after repair (off by default)"
     )
     serve.add_argument("--timeout", type=float, default=600.0, help="upstream read timeout in seconds (default: 600)")
+    serve.add_argument(
+        "--keepalive",
+        type=float,
+        default=10.0,
+        help="seconds between SSE keep-alive comments while a streaming tool request is buffered; "
+        "0 turns them off (default: 10)",
+    )
     serve.add_argument("--quiet", action="store_true", help="no per-request log lines")
 
     parse = sub.add_parser(
@@ -395,6 +402,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise UsageError("--retries must be 0 or more")
     if args.timeout <= 0:
         raise UsageError("--timeout must be positive")
+    if args.keepalive < 0:
+        raise UsageError("--keepalive must be 0 or more")
     import uvicorn
 
     from .proxy import ProxyConfig, ToolfixApp
@@ -419,6 +428,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         log_content=args.log_content,
         quiet=args.quiet,
         timeout=args.timeout,
+        keepalive=args.keepalive,
     )
     app = ToolfixApp(config)
     shown_host = f"[{args.host}]" if family == socket.AF_INET6 else args.host

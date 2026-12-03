@@ -64,6 +64,12 @@ class Outcome:
         return None if self.status == "skipped" else self.status
 
 
+def _wants_json_output(request: dict[str, Any]) -> bool:
+    """True when the client asked for JSON output (``response_format``)."""
+    fmt = request.get("response_format")
+    return isinstance(fmt, dict) and fmt.get("type") in {"json_object", "json_schema"}
+
+
 def is_tool_request(request: Any) -> bool:
     """True when the request defines tools and does not forbid calling them."""
     if not isinstance(request, dict):
@@ -234,6 +240,7 @@ def _repair_choice(
     api_style: str,
     opts: Options,
     notes: list[str],
+    allow_whole: bool = True,
 ) -> _ChoiceResult:
     res = _ChoiceResult()
     message = choice.get("message")
@@ -241,7 +248,7 @@ def _repair_choice(
         return res
     content = _content_text(message)
     finish = choice.get("finish_reason")
-    ctx = Context(tools, allow_truncated=finish != "length")
+    ctx = Context(tools, allow_truncated=finish != "length", allow_whole=allow_whole)
 
     native = message.get("tool_calls")
     if isinstance(native, list) and native:
@@ -362,7 +369,8 @@ def repair_response(request: Any, response: Any, opts: Options | None = None) ->
     if not isinstance(choices, list):
         return Outcome(response=response, status="skipped")
     notes: list[str] = []
-    results = [_repair_choice(c, tools, api_style, opts, notes) for c in choices if isinstance(c, dict)]
+    allow_whole = not _wants_json_output(request)
+    results = [_repair_choice(c, tools, api_style, opts, notes, allow_whole) for c in choices if isinstance(c, dict)]
     if not results:
         return Outcome(response=response, status="unchanged", empty=True)
     status = min((r.status for r in results), key=_PRIORITY.index)

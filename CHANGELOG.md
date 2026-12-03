@@ -12,4 +12,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - Normalisation of native tool calls: object or invalid-JSON `arguments`, missing ids, wrong-case names, `finish_reason`.
 - Conservative JSON repair and JSON-schema type coercion for arguments; anything ambiguous is left unchanged and marked `x-toolfix: unparsed`.
 - Think stripping, empty-reply retries, SSE re-emission for streaming clients (with `stream_options.include_usage`), `x-toolfix*` headers, one log line per request and `GET /toolfix/stats`.
+- Llama 3.1 `<function=NAME>{json}</function>` custom-tool calls, and Gemma 4 calls ending in `<turn|>`.
+- Conservative detection: markup inside code, quoted mid-sentence or followed by prose is never converted; fenced JSON only when it is the whole reply; tool definitions and JSON Schema arguments are never calls; whole-reply JSON is not converted when the request sets a JSON `response_format`. A labelled corpus (77 replies) guards this.
+- Only a leading reasoning block is stripped; `<think>` text in code, prose or tool arguments is kept.
+- Qwen3-Coder XML parsed by structure, so values may contain `<tool_call>`, `<function=...>` or `</parameter>` text.
+- Client disconnects cancel the upstream request; no shared cookie jar and no added default headers; bodies on any method are forwarded; unchanged non-streaming replies are passed back byte for byte; SSE keep-alive comments (`--keepalive`) while a streaming tool request is buffered; `usage` summed over retries; a number at the end of truncated JSON is never completed.
 - `toolfix parse` for offline repair of saved responses (`-o` refuses to overwrite without `--force`) and `toolfix test` to check a model server directly.
