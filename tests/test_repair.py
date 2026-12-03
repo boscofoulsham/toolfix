@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import copy
+import json
+import re
+
+from helpers import TOOLS, calls_of, request, response
+from toolfix.repair import Options, is_tool_request, make_call_id, repair_response
+
+XML = (
+    "<think>\nI need the test file.\n</think>\nReading the test.\n<tool_call>\n<function=read_file>\n"
+    "<parameter=path>\ntests/t.py\n</parameter>\n<parameter=max_lines>\n40\n</parameter>\n</function>\n</tool_call>"
+)
+
+
+def test_repairs_text_call_into_tool_calls():
+    resp = response(XML)
+    original = copy.deepcopy(resp)
+    out = repair_response(request(), resp)
+    assert out.status == "repaired" and out.formats == ["qwen3_coder_xml"] and out.calls == 1
+    choice = out.response["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] == "Reading the test."
+    tc = choice["message"]["tool_calls"][0]
+    assert re.fullmatch(r"call_[A-Za-z0-9]{24}", tc["id"])
+    assert tc["type"] == "function"
+    assert isinstance(tc["function"]["arguments"], str)
+    assert calls_of(out.response) == [("read_file", {"path": "tests/t.py", "max_lines": 40})]
+    assert resp == original  # input not mutated
+    assert out.header() == "repaired"
+
+
+def test_content_becomes_null_when_only_a_call():
+    out = repair_response(
+        request(), response('<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>')
+    )
+    assert out.response["choices"][0]["message"]["content"] is None
+
+
+def test_schema_coercion_on_recovered_calls():
+    out = repair_response(
+        request(),
+        response('<tool_call>{"name": "read_file", "arguments": {"path": "a", "max_lines": "12"}}</tool_call>'),
+    )
+    assert calls_of(out.response) == [("read_file", {"path": "a", "max_lines": 12})]
+    assert any("coerced" in n for n in out.notes)
+
+
+def test_schema_problems_reported_and_strict_mode():
+    text = '<tool_call>{"name": "write_file", "arguments": {"path": "a"}}</tool_call>'
+    out = repair_response(request(), response(text))
+    assert out.status == "repaired"
+    assert "schema: write_file: arguments: missing required key 'content'" in out.notes
+    strict = repair_response(request(), response(text), Options(strict_schema=True))
+    assert strict.status == "unparsed"
+    assert strict.response["choices"][0]["message"]["content"] == text
+
+
+def test_unparsed_leaves_response_identical():
+    resp = response('<tool_call>{"name": "read_file", "arguments": {"path": </tool_call>')
+    out = repair_response(request(), resp)
+    assert out.status == "unparsed" and out.header() == "unparsed"
+    assert out.response is resp
+    assert out.empty is False
+
+
+def test_unknown_tool_leaves_response_identical():
+    resp = response('<tool_call>{"name": "format_disk", "arguments": {}}</tool_call>')
+    out = repair_response(request(), resp)
+    assert out.status == "unparsed" and out.response is resp
+    assert any("format_disk" in n for n in out.notes)
+
+
+def test_tool_free_requests_are_skipped():
+    resp = response('<tool_call>{"name": "read_file", "arguments": {}}</tool_call>')
+    body = {"model": "m", "messages": []}
+    out = repair_response(body, resp)
+    assert out.status == "skipped" and out.response is resp
+    assert repair_response(request(tool_choice="none"), resp).status == "skipped"
+    assert repair_response(None, resp).status == "skipped"
+    assert repair_response(request(), "not a dict").status == "skipped"
+    assert repair_response(request(), {"object": "error"}).status == "skipped"
+
+
+def test_is_tool_request():
+    assert is_tool_request(request())
+    assert is_tool_request(request(tool_choice="auto"))
+    assert not is_tool_request(request(tool_choice="none"))
+    assert not is_tool_request({"tools": []})
+    assert is_tool_request({"functions": [{"name": "f"}]})
+    assert not is_tool_request("x")
+
+
+def test_plain_answer_unchanged():
+    resp = response("The answer is 4.")
+    out = repair_response(request(), resp)
+    assert out.status == "unchanged" and out.response is resp and not out.empty and out.header() is None
+
+
+def test_think_stripping_default_and_disabled():
+    resp = response("<think>hmm</think>\nThe answer is 4.")
+    out = repair_response(request(), resp)
+    assert out.status == "think-stripped"
+    assert out.response["choices"][0]["message"]["content"] == "The answer is 4."
+    kept = repair_response(request(), resp, Options(strip_think=False))
+    assert kept.status == "unchanged"
+
+
+def test_think_kept_but_call_removed_when_strip_disabled():
+    out = repair_response(request(), response(XML), Options(strip_think=False))
+    content = out.response["choices"][0]["message"]["content"]
+    assert content.startswith("<think>") and "<tool_call>" not in content and "Reading the test." in content
+
+
+def test_call_inside_think_is_not_taken_when_there_is_an_answer():
+    text = (
+        '<think>maybe <tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call></think>No call needed.'
+    )
+    out = repair_response(request(), response(text))
+    assert out.status == "think-stripped"
+    assert "tool_calls" not in out.response["choices"][0]["message"]
+
+
+def test_call_inside_think_with_nothing_else_is_recovered():
+    # vllm-project/vllm#39056
+    text = '<think>\nI need it.\n<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>\n</think>'
+    out = repair_response(request(), response(text))
+    assert out.status == "repaired" and out.formats == ["hermes@reasoning"]
+    assert out.response["choices"][0]["message"]["content"] is None
+    # bare JSON inside reasoning is not trusted
+    text = '<think>{"name": "read_file", "parameters": {"path": "a"}}</think>'
+    assert repair_response(request(), response(text)).status != "repaired"
+
+
+def test_call_in_reasoning_field_is_recovered():
+    reasoning = (
+        "Open it.\n<tool_call>\n<function=read_file>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+    )
+    out = repair_response(request(), response("", reasoning_content=reasoning))
+    assert out.status == "repaired"
+    msg = out.response["choices"][0]["message"]
+    assert msg["reasoning_content"] == "Open it."
+    assert calls_of(out.response) == [("read_file", {"path": "a.py"})]
+    out = repair_response(request(), response(None, reasoning=reasoning))
+    assert out.status == "repaired" and out.response["choices"][0]["message"]["reasoning"] == "Open it."
+
+
+def test_empty_detection():
+    assert repair_response(request(), response("")).empty
+    assert repair_response(request(), response(None)).empty
+    assert repair_response(request(), response("   \n")).empty
+    assert repair_response(request(), response("<think>only thoughts</think>")).empty
+    assert repair_response(request(), response(None, tool_calls=[])).empty
+    assert repair_response(request(), response("", finish_reason="length")).empty
+    assert repair_response(request(), {"choices": []}).empty
+    assert not repair_response(request(), response("hi")).empty
+
+
+def test_native_tool_calls_untouched_when_fine():
+    native = [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}}]
+    resp = response(None, finish_reason="tool_calls", tool_calls=native)
+    out = repair_response(request(), resp)
+    assert out.status == "unchanged" and out.response is resp and out.calls == 1
+
+
+def test_native_tool_calls_normalised():
+    native = [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "Read_File", "arguments": {"path": "a", "max_lines": "3"}},
+        },
+        {"function": {"name": "run_command", "arguments": "{'command': 'ls',}"}},
+        {"id": "c3", "type": "function", "function": {"name": "list-files", "arguments": ""}},
+        {"id": "c4", "type": "function", "function": {"name": "read_file", "arguments": json.dumps('{"path": "b"}')}},
+    ]
+    out = repair_response(request(), response("<think>x</think>", finish_reason="stop", tool_calls=native))
+    assert out.status == "normalised"
+    msg = out.response["choices"][0]["message"]
+    assert out.response["choices"][0]["finish_reason"] == "tool_calls"
+    assert msg["content"] is None
+    assert calls_of(out.response) == [
+        ("read_file", {"path": "a", "max_lines": 3}),
+        ("run_command", {"command": "ls"}),
+        ("list-files", {}),
+        ("read_file", {"path": "b"}),
+    ]
+    assert msg["tool_calls"][1]["id"].startswith("call_") and msg["tool_calls"][1]["type"] == "function"
+
+
+def test_native_unrepairable_arguments():
+    native = [{"id": "c", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a'}}]
+    resp = response(None, finish_reason="tool_calls", tool_calls=native)
+    out = repair_response(request(), resp)
+    assert out.status == "unparsed" and out.response is resp
+
+
+def test_native_finish_reason_fixed():
+    native = [{"id": "c", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}}]
+    out = repair_response(request(), response(None, finish_reason="stop", tool_calls=native))
+    assert out.status == "normalised" and out.response["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_legacy_function_call():
+    body = {"model": "m", "messages": [], "functions": [t["function"] for t in TOOLS]}
+    out = repair_response(body, response('{"name": "read_file", "arguments": {"path": "a"}}'))
+    assert out.status == "repaired"
+    choice = out.response["choices"][0]
+    assert choice["finish_reason"] == "function_call"
+    assert choice["message"]["function_call"] == {"name": "read_file", "arguments": '{"path": "a"}'}
+    assert "tool_calls" not in choice["message"]
+    two = '[{"name": "read_file", "arguments": {"path": "a"}}, {"name": "read_file", "arguments": {"path": "b"}}]'
+    assert repair_response(body, response(two)).status == "unparsed"
+    native = response(None, function_call={"name": "read_file", "arguments": {"path": "a"}})
+    out = repair_response(body, native)
+    assert out.status == "normalised"
+    assert out.response["choices"][0]["message"]["function_call"]["arguments"] == '{"path": "a"}'
+
+
+def test_finish_reason_length_refuses_truncated_json():
+    text = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}'
+    assert repair_response(request(), response(text, finish_reason="length")).status == "unparsed"
+    assert repair_response(request(), response(text, finish_reason="stop")).status == "repaired"
+
+
+def test_multiple_choices():
+    resp = response('<tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>')
+    resp["choices"].append({"index": 1, "message": {"role": "assistant", "content": "plain"}, "finish_reason": "stop"})
+    out = repair_response(request(), resp)
+    assert out.status == "repaired"
+    assert out.response["choices"][1]["message"]["content"] == "plain"
+
+
+def test_mistral_ids_are_nine_chars():
+    out = repair_response(request(), response('[TOOL_CALLS]read_file[ARGS]{"path": "a"}'))
+    assert re.fullmatch(r"[A-Za-z0-9]{9}", out.response["choices"][0]["message"]["tool_calls"][0]["id"])
+    assert len(make_call_id()) == 29
+
+
+def test_harmony_cleanup_in_content():
+    text = (
+        "<|channel|>analysis<|message|>Need file.<|end|><|start|>assistant<|channel|>commentary "
+        'to=functions.read_file <|constrain|>json<|message|>{"path": "a"}<|call|>'
+    )
+    out = repair_response(request(), response(text))
+    assert out.status == "repaired"
+    assert out.response["choices"][0]["message"]["content"] is None
+
+
+def test_non_string_content_is_ignored():
+    resp = response([{"type": "text", "text": "hi"}])
+    assert repair_response(request(), resp).status == "unchanged"
+
+
+def test_message_not_a_dict():
+    resp = {"choices": [{"index": 0, "message": "oops"}]}
+    assert repair_response(request(), resp).status == "unchanged"

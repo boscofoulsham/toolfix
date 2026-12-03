@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-demo-1",
+  "object": "chat.completion",
+  "created": 1764763200,
+  "model": "qwen3-coder:30b",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "<think>\nThe test for the invoice total is failing. I should read the test before touching the code.\n</think>\nI'll read the failing test first, then run it on its own.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\ntests/test_invoice.py\n</parameter>\n<parameter=max_lines>\n80\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=run_command>\n<parameter=command>\npytest tests/test_invoice.py -q\n</parameter>\n<parameter=timeout_seconds>\n120\n</parameter>\n</function>\n</tool_call>"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 812,
+    "completion_tokens": 97,
+    "total_tokens": 909
+  }
+}

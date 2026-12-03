@@ -1,0 +1,64 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "read_file",
+      "description": "Read a text file from the project.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "Path relative to the project root"},
+          "max_lines": {"type": "integer", "description": "Stop after this many lines"}
+        },
+        "required": ["path"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "write_file",
+      "description": "Create or overwrite a text file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string"},
+          "content": {"type": "string"}
+        },
+        "required": ["path", "content"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "run_command",
+      "description": "Run a shell command in the project directory.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string"},
+          "timeout_seconds": {"type": "integer"},
+          "env": {"type": "object"}
+        },
+        "required": ["command"]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "search_code",
+      "description": "Search the project for a pattern.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {"type": "string"},
+          "case_sensitive": {"type": "boolean"},
+          "globs": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["pattern"]
+      }
+    }
+  }
+]

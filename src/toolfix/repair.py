@@ -1,0 +1,383 @@
+"""Repair a chat completion response given the request that produced it.
+
+Pure functions, no I/O: :func:`repair_response` takes the request body and the
+upstream response body (both decoded JSON) and returns a new response plus an
+account of what changed. The proxy, the ``parse`` command and the tests all
+go through this one function.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import secrets
+import string
+from dataclasses import dataclass, field
+from typing import Any
+
+from .formats import Call, Context, Extraction, extract, extract_tagged, find_think_regions, mask
+from .jsonrepair import JSONRepairError, loads
+from .schema import ToolIndex, coerce, tools_from_request, validate
+
+__all__ = ["Options", "Outcome", "is_tool_request", "make_call_id", "repair_response"]
+
+_ALNUM = string.ascii_letters + string.digits
+
+
+def make_call_id(fmt: str = "") -> str:
+    """Return a tool call id: ``call_<24 random chars>``.
+
+    Mistral chat templates reject ids that are not exactly 9 alphanumeric
+    characters (see the vLLM tool calling docs), so calls recovered from the
+    Mistral format get a 9-character id instead.
+    """
+    if fmt == "mistral":
+        return "".join(secrets.choice(_ALNUM) for _ in range(9))
+    return "call_" + "".join(secrets.choice(_ALNUM) for _ in range(24))
+
+
+@dataclass
+class Options:
+    strip_think: bool = True
+    #: leave the response alone if repaired arguments fail schema validation
+    strict_schema: bool = False
+
+
+@dataclass
+class Outcome:
+    response: dict[str, Any]
+    #: "skipped" (not a tool request), "unchanged", "repaired", "normalised",
+    #: "unparsed" or "think-stripped"
+    status: str = "unchanged"
+    formats: list[str] = field(default_factory=list)
+    calls: int = 0
+    notes: list[str] = field(default_factory=list)
+    #: no tool calls and no visible content: a candidate for a retry
+    empty: bool = False
+
+    @property
+    def changed(self) -> bool:
+        return self.status in {"repaired", "normalised", "think-stripped"}
+
+    def header(self) -> str | None:
+        if self.status in {"repaired", "normalised", "unparsed"}:
+            return self.status
+        return None
+
+
+def is_tool_request(request: Any) -> bool:
+    """True when the request defines tools and does not forbid calling them."""
+    if not isinstance(request, dict):
+        return False
+    defs, _ = tools_from_request(request)
+    if not defs:
+        return False
+    choice = request.get("tool_choice", request.get("function_call"))
+    return choice != "none"
+
+
+def _content_text(message: dict[str, Any]) -> str | None:
+    content = message.get("content")
+    return content if isinstance(content, str) else None
+
+
+def _cut(text: str, spans: list[tuple[int, int]]) -> str:
+    """Remove ``spans`` (may overlap) from ``text``."""
+    if not spans:
+        return text
+    spans = sorted(spans)
+    out: list[str] = []
+    pos = 0
+    for a, b in spans:
+        if a > pos:
+            out.append(text[pos:a])
+        pos = max(pos, b)
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _tidy(text: str) -> str:
+    lines = [line.rstrip() for line in text.strip().splitlines()]
+    tidy: list[str] = []
+    for line in lines:
+        if not line and tidy and not tidy[-1]:
+            continue
+        tidy.append(line)
+    return "\n".join(tidy)
+
+
+def _finalise_args(call: Call, tools: ToolIndex, notes: list[str]) -> tuple[dict[str, Any], list[str]]:
+    schema = tools.schema(call.name)
+    args, changes = coerce(call.arguments, schema)
+    for change in changes:
+        notes.append(f"{call.name}: coerced {change}")
+    return args, validate(args, schema)
+
+
+def _tool_call_obj(name: str, args: Any, fmt: str) -> dict[str, Any]:
+    return {
+        "id": make_call_id(fmt),
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+    }
+
+
+class _ChoiceResult:
+    def __init__(self) -> None:
+        self.status = "unchanged"
+        self.formats: list[str] = []
+        self.calls = 0
+        self.empty = False
+
+
+def _native_args(raw: Any, i: int, notes: list[str]) -> tuple[Any, bool, bool]:
+    """Decode a native ``arguments`` value. Returns ``(args, changed, failed)``."""
+    if isinstance(raw, (dict, list)):
+        notes.append(f"tool_calls[{i}]: arguments were an object, not a JSON string")
+        return raw, True, False
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        notes.append(f"tool_calls[{i}]: empty arguments replaced with {{}}")
+        return {}, True, False
+    if not isinstance(raw, str):
+        return None, False, True
+    changed = False
+    try:
+        args: Any = json.loads(raw)
+    except (ValueError, RecursionError):
+        try:
+            args, fixed = loads(raw)
+        except JSONRepairError as exc:
+            notes.append(f"tool_calls[{i}]: arguments are not valid JSON and could not be repaired ({exc})")
+            return None, False, True
+        changed = True
+        notes.append(f"tool_calls[{i}]: repaired arguments ({', '.join(fixed)})")
+    if isinstance(args, str) and args.strip()[:1] == "{":
+        try:
+            inner, _ = loads(args)
+        except JSONRepairError:
+            inner = None
+        if isinstance(inner, dict):
+            notes.append(f"tool_calls[{i}]: arguments were double-encoded")
+            return inner, True, False
+    return args, changed, False
+
+
+def _repair_native(message: dict[str, Any], tools: ToolIndex, notes: list[str], res: _ChoiceResult) -> None:
+    """Normalise tool calls the server already parsed (object or invalid JSON arguments)."""
+    calls = message["tool_calls"]
+    any_changed = False
+    any_failed = False
+    new_calls = []
+    for i, tc in enumerate(calls):
+        if not isinstance(tc, dict):
+            new_calls.append(tc)
+            continue
+        tc = dict(tc)
+        fn = dict(tc.get("function") or {})
+        changed = False
+        if not tc.get("id"):
+            tc["id"] = make_call_id()
+            changed = True
+            notes.append(f"tool_calls[{i}]: added missing id")
+        if tc.get("type") != "function":
+            tc["type"] = "function"
+            changed = True
+        name = fn.get("name")
+        resolved = tools.resolve(name)
+        if resolved and resolved != name:
+            fn["name"] = resolved
+            changed = True
+            notes.append(f"tool_calls[{i}]: name {name!r} -> {resolved!r}")
+        args, args_changed, failed = _native_args(fn.get("arguments"), i, notes)
+        any_failed = any_failed or failed
+        if not failed and resolved and isinstance(args, dict):
+            args, changes = coerce(copy.deepcopy(args), tools.schema(resolved))
+            if changes:
+                args_changed = True
+                notes.extend(f"tool_calls[{i}] {resolved}: coerced {c}" for c in changes)
+        if args_changed:
+            fn["arguments"] = json.dumps(args, ensure_ascii=False)
+            changed = True
+        tc["function"] = fn
+        new_calls.append(tc)
+        any_changed = any_changed or changed
+    if any_changed:
+        message["tool_calls"] = new_calls
+        res.status = "normalised"
+    elif any_failed:
+        res.status = "unparsed"
+    res.calls = len(calls)
+
+
+def _search(content: str, ctx: Context, regions: list[tuple[int, int, int, int]]) -> tuple[Extraction, bool]:
+    """Find calls outside reasoning; fall back to tagged calls inside it.
+
+    Returns ``(extraction, found_inside_reasoning)``.
+    """
+    masked = mask(content, [(a, b) for a, b, _, _ in regions])
+    ex = extract(masked, ctx)
+    if ex or not regions:
+        return ex, False
+    if masked.strip():
+        return ex, False
+    # Nothing visible besides reasoning: a model sometimes emits its call
+    # inside <think> and stops (vllm-project/vllm#39056). Only explicit tagged
+    # formats are trusted there; bare JSON in reasoning is usually an example.
+    _, _, inner_start, inner_end = regions[-1]
+    outside = [(0, inner_start), (inner_end, len(content))]
+    ex = extract_tagged(mask(content, outside), ctx)
+    return ex, bool(ex)
+
+
+def _repair_choice(
+    choice: dict[str, Any],
+    tools: ToolIndex,
+    api_style: str,
+    opts: Options,
+    notes: list[str],
+) -> _ChoiceResult:
+    res = _ChoiceResult()
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return res
+    content = _content_text(message)
+    finish = choice.get("finish_reason")
+    ctx = Context(tools, allow_truncated=finish != "length")
+
+    native = message.get("tool_calls")
+    if isinstance(native, list) and native:
+        _repair_native(message, tools, notes, res)
+        if res.status != "unparsed" and finish in (None, "stop"):
+            choice["finish_reason"] = "tool_calls"
+            res.status = "normalised"
+        if content and opts.strip_think:
+            regions = find_think_regions(content)
+            if regions:
+                message["content"] = _tidy(_cut(content, [(a, b) for a, b, _, _ in regions])) or None
+                if res.status == "unchanged":
+                    res.status = "think-stripped"
+        return res
+    if isinstance(message.get("function_call"), dict):
+        fc = message["function_call"]
+        if isinstance(fc.get("arguments"), (dict, list)):
+            fc["arguments"] = json.dumps(fc["arguments"], ensure_ascii=False)
+            res.status = "normalised"
+        res.calls = 1
+        return res
+
+    regions = find_think_regions(content) if content else []
+    ex = Extraction()
+    in_reasoning = False
+    reasoning_field = None
+    if content:
+        ex, in_reasoning = _search(content, ctx, regions)
+    visible = mask(content, [(a, b) for a, b, _, _ in regions]) if content else ""
+    if not ex and not visible.strip():
+        # vLLM's reasoning parser may move a tool call into the separate
+        # reasoning field (vllm-project/vllm#39056): look there for tagged calls.
+        for key in ("reasoning_content", "reasoning"):
+            text = message.get(key)
+            if isinstance(text, str) and text.strip():
+                found = extract_tagged(text, ctx)
+                if found:
+                    ex, reasoning_field = found, key
+                    break
+
+    if ex.failures:
+        for f in ex.failures:
+            notes.append(f"{f.fmt}: {f.reason}")
+        res.status = "unparsed"
+        res.formats = sorted({f.fmt for f in ex.failures})
+    elif ex.calls:
+        problems: list[str] = []
+        tool_calls = []
+        for call in ex.calls:
+            args, issues = _finalise_args(call, tools, notes)
+            for r in call.repairs:
+                note = f"{call.name}: {r}"
+                if note not in notes:
+                    notes.append(note)
+            problems.extend(f"{call.name}: {p}" for p in issues)
+            tool_calls.append(_tool_call_obj(call.name, args, call.fmt))
+        notes.extend(f"schema: {p}" for p in problems)
+        if problems and opts.strict_schema:
+            res.status = "unparsed"
+            res.formats = ex.formats
+            return res
+        if api_style == "functions" and len(tool_calls) > 1:
+            notes.append("several calls found but the legacy 'functions' API allows only one; left unchanged")
+            res.status = "unparsed"
+            res.formats = ex.formats
+            return res
+        spans = [(c.start, c.end) for c in ex.calls] + ex.extra_spans
+        if reasoning_field:
+            remaining = _cut(message[reasoning_field], spans)
+            for clean in ex.cleanups:
+                remaining = clean(remaining)
+            message[reasoning_field] = _tidy(remaining) or None
+            spans = []
+        if opts.strip_think and content:
+            spans += [(a, b) for a, b, _, _ in regions]
+        new_content = _cut(content, spans) if content else ""
+        for clean in ex.cleanups:
+            new_content = clean(new_content)
+        message["content"] = _tidy(new_content) or None
+        if api_style == "functions":
+            message["function_call"] = tool_calls[0]["function"]
+            choice["finish_reason"] = "function_call"
+        else:
+            message["tool_calls"] = tool_calls
+            choice["finish_reason"] = "tool_calls"
+        res.status = "repaired"
+        res.calls = len(tool_calls)
+        res.formats = [f + ("@reasoning" if (in_reasoning or reasoning_field) else "") for f in ex.formats]
+        return res
+
+    if content and opts.strip_think and regions:
+        new_content = _tidy(_cut(content, [(a, b) for a, b, _, _ in regions]))
+        message["content"] = new_content or None
+        if res.status == "unchanged":
+            res.status = "think-stripped"
+    final = message.get("content")
+    if res.status != "unparsed" and not (isinstance(final, str) and final.strip()) and not visible.strip():
+        res.empty = True
+    return res
+
+
+_PRIORITY = ["repaired", "unparsed", "normalised", "think-stripped", "unchanged"]
+
+
+def repair_response(request: Any, response: Any, opts: Options | None = None) -> Outcome:
+    """Repair ``response`` (a ``chat.completion`` dict) for ``request``.
+
+    Never raises for odd input: anything it does not understand is returned
+    unchanged with ``status="skipped"``.
+    """
+    opts = opts or Options()
+    if not isinstance(response, dict) or not is_tool_request(request):
+        return Outcome(response=response, status="skipped")
+    defs, api_style = tools_from_request(request)
+    tools = ToolIndex(defs)
+    new = copy.deepcopy(response)
+    choices = new.get("choices")
+    if not isinstance(choices, list):
+        return Outcome(response=response, status="skipped")
+    notes: list[str] = []
+    results = [_repair_choice(c, tools, api_style, opts, notes) for c in choices if isinstance(c, dict)]
+    if not results:
+        return Outcome(response=response, status="unchanged", empty=True)
+    status = min((r.status for r in results), key=_PRIORITY.index)
+    formats: list[str] = []
+    for r in results:
+        for f in r.formats:
+            if f not in formats:
+                formats.append(f)
+    outcome = Outcome(
+        response=new if status in {"repaired", "normalised", "think-stripped"} else response,
+        status=status,
+        formats=formats,
+        calls=sum(r.calls for r in results),
+        notes=notes,
+        empty=all(r.empty for r in results),
+    )
+    return outcome
