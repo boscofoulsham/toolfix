@@ -103,16 +103,6 @@ Check whether your model needs it at all (sends one canned tool-calling request 
 uvx toolfix test --upstream http://localhost:11434 --model qwen3-coder:30b
 ```
 
-> **Try it before it's published.** toolfix is not on PyPI yet, so `uvx toolfix` will not find it. From a checkout of this repository:
->
-> ```sh
-> uv build
-> uvx --from ./dist/toolfix-0.1.0-py3-none-any.whl toolfix parse examples/qwen3-coder-response.json --tools examples/tools.json
-> uvx --from ./dist/toolfix-0.1.0-py3-none-any.whl toolfix serve --upstream http://localhost:11434
-> ```
->
-> or `pip install ./dist/toolfix-0.1.0-py3-none-any.whl` into any virtualenv and run `toolfix ...`.
-
 ## Usage
 
 ### `toolfix serve`
