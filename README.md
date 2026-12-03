@@ -143,7 +143,7 @@ One line per request goes to stderr:
 toolfix: 200 POST /v1/chat/completions model=qwen3-coder-xml stream=no repaired format=qwen3_coder_xml calls=1 retries=0 90ms
 ```
 
-Inspected responses carry headers: `x-toolfix` (`repaired`, `normalised`, `unparsed`, `think-stripped` or `unchanged`), `x-toolfix-format` and `x-toolfix-retries`. `GET /toolfix/stats` returns counters as JSON (requests, repaired, normalised, unparsed, retries, upstream errors, repairs per format, uptime).
+Inspected responses carry headers: `x-toolfix` (`repaired`, `normalised`, `unparsed`, `think-stripped`, `unchanged`, or `skipped` when the upstream body is not a completion), `x-toolfix-format` and `x-toolfix-retries`. `GET /toolfix/stats` returns counters as JSON (requests, repaired, normalised, unparsed, retries, upstream errors, repairs per format, uptime).
 
 ### `toolfix parse`
 

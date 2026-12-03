@@ -233,6 +233,9 @@ class _Handler(BaseHTTPRequestHandler):
             model = req.get("model", "")
             count = self.server.counters.get(model, 0) + 1
             self.server.counters[model] = count
+        if model == "error-200":
+            self._json(200, {"error": {"message": "model not loaded", "type": "invalid_request_error"}})
+            return
         if model == "error-500":
             self._json(500, {"error": {"message": "model crashed", "type": "server_error"}})
             return

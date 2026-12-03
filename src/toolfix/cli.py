@@ -407,6 +407,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except OSError as exc:
         sock.close()
         raise UsageError(f"cannot listen on {args.host}:{args.port}: {exc.strerror or exc}") from None
+    # Listen now so connections made right after the banner queue up instead
+    # of being refused while uvicorn starts.
+    sock.listen(2048)
     port = sock.getsockname()[1]
     config = ProxyConfig(
         upstream=upstream,

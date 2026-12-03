@@ -338,3 +338,12 @@ def test_think_stripped_header(proxy, fake):
     raw = client(proxy).chat.completions.with_raw_response.create(model="think-plain", messages=MESSAGES, tools=TOOLS)
     assert raw.headers["x-toolfix"] == "think-stripped"
     assert raw.parse().choices[0].message.content == "Plain answer."
+
+
+def test_error_body_with_status_200_reaches_streaming_client(proxy):
+    with pytest.raises(openai.APIError) as info:
+        list(client(proxy).chat.completions.create(model="error-200", messages=MESSAGES, tools=TOOLS, stream=True))
+    assert "model not loaded" in str(info.value)
+    raw = client(proxy).chat.completions.with_raw_response.create(model="error-200", messages=MESSAGES, tools=TOOLS)
+    assert raw.headers["x-toolfix"] == "skipped"
+    assert json.loads(raw.text)["error"]["message"] == "model not loaded"

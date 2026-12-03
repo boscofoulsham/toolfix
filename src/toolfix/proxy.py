@@ -215,7 +215,7 @@ class ToolfixApp:
         self.stats.passthrough += 1
         # Content-Length is kept so the body is streamed with a known length
         # instead of chunked encoding, which some model servers do not accept.
-        headers = _filter_headers(scope["headers"], {"host"})
+        headers = _filter_headers(scope["headers"], {"host", "expect"})
 
         async def body_iter() -> AsyncIterator[bytes]:
             while True:
@@ -332,9 +332,11 @@ class ToolfixApp:
         result = outcome.response
         if wants_stream:
             self.stats.streams_reemitted += 1
-            if isinstance(result, dict) and result.get("object") in (None, "chat.completion"):
+            if isinstance(result, dict) and isinstance(result.get("choices"), list):
                 body_out = encode_events(completion_to_chunks(result, include_usage))
             else:
+                # Not a completion (for example {"error": ...} with status 200):
+                # send it as one event so the client's SDK can raise it.
                 body_out = encode_events([result])
             hdrs = keep + [("content-type", "text/event-stream; charset=utf-8"), ("cache-control", "no-cache")]
             await self._send(send, resp.status_code, hdrs + extra + [("content-length", str(len(body_out)))], body_out)
