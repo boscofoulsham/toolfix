@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import os
 import socket
 import sys
@@ -460,6 +461,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print(f"toolfix: note: listening on {args.host} exposes your model server to the network", file=sys.stderr)
+    # An upstream that breaks off mid-body is reported by toolfix's own log line
+    # ("upstream stream broke"); uvicorn's generic message would only repeat it.
+    logging.getLogger("uvicorn.error").addFilter(
+        lambda record: "returned without completing response" not in record.getMessage()
+    )
     server = uvicorn.Server(
         uvicorn.Config(
             app,

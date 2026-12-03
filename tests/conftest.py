@@ -57,6 +57,15 @@ class RunningProxy:
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def wait_for_log(self, needle: str, timeout: float = 10.0) -> list[str]:
+        """Wait until a log line containing ``needle`` exists; return all lines."""
+        deadline = time.time() + timeout
+        while True:
+            lines = self.log.getvalue().splitlines()
+            if any(needle in line for line in lines) or time.time() > deadline:
+                return lines
+            time.sleep(0.01)
+
     def log_lines(self, n: int, timeout: float = 5.0) -> list[str]:
         """Wait until at least ``n`` log lines exist (lines are written after the response)."""
         deadline = time.time() + timeout
@@ -116,6 +125,11 @@ def shared_proxy(upstream):
 @pytest.fixture
 def proxy(fake, shared_proxy):
     """The default proxy, with fresh counters and log for each test."""
+    # Requests from the previous test (a disconnect, for example) may still be
+    # finishing; wait until they have written their log lines.
+    deadline = time.time() + 10
+    while shared_proxy.app.in_flight and time.time() < deadline:
+        time.sleep(0.01)
     shared_proxy.app.stats = Stats()
     shared_proxy.log.seek(0)
     shared_proxy.log.truncate()

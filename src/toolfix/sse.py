@@ -91,8 +91,15 @@ def completion_to_chunks(completion: dict[str, Any], include_usage: bool = False
     return chunks
 
 
+def _dump(obj: Any) -> bytes:
+    try:
+        return json.dumps(obj, ensure_ascii=False).encode()
+    except UnicodeEncodeError:  # lone surrogates: ASCII escapes are still valid JSON
+        return json.dumps(obj).encode()
+
+
 def encode_events(chunks: Iterable[dict[str, Any]]) -> bytes:
-    parts = [b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n" for c in chunks]
+    parts = [b"data: " + _dump(c) + b"\n\n" for c in chunks]
     parts.append(b"data: [DONE]\n\n")
     return b"".join(parts)
 

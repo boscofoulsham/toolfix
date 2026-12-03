@@ -4,6 +4,8 @@ import copy
 import json
 import re
 
+import pytest
+
 from helpers import TOOLS, calls_of, request, response
 from toolfix.repair import Options, is_tool_request, make_call_id, repair_response
 
@@ -359,3 +361,52 @@ def test_raw_first_parse_beats_a_think_close_inside_arguments():
     )
     out = repair_response(request(), response(text))
     assert calls_of(out.response) == [("write_file", {"path": "s.py", "content": "a.split('</think>')"})]
+
+
+# -- review round 3 regressions ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("after_think"),
+    [
+        "```python\nimport os\n\n\ndef main():\n    return os.getcwd()\n```",  # PEP 8 blank lines
+        "```diff\n--- a/x.py\n+++ b/x.py\n@@ -1,3 +1,3 @@\n a = 1\n \n-b = 2\n+b = 3\n```",  # diff context line " "
+        "Roses are red,  \nviolets are blue.",  # Markdown hard line break
+        "Section A\x0cSection B Line sep",  # form feed, U+2028
+        "  - indented bullet stays indented\n  - second",  # leading indentation
+        "trailing spaces stay   \n\n\n\nand blank lines too\n\n",
+    ],
+)
+def test_think_stripping_removes_only_the_block(after_think):
+    # review 3 N1: the rest of the reply is byte-identical
+    out = repair_response(request(), response("<think>\nreasoning\n</think>\n\n" + after_think))
+    assert out.response["choices"][0]["message"]["content"] == after_think
+    assert out.removed == {0: [(0, len("<think>\nreasoning\n</think>\n\n"))]}
+
+
+def test_prose_next_to_a_call_is_byte_identical():
+    # review 3 N2: tokens in inline code and code blocks in the prose are kept
+    prose = (
+        "I'll make the parser drop `<|im_end|>` and `</s>` tokens.\n\n```python\nimport os\n\n\nx = 1\n```\n\n"
+        "Writing it now."
+    )
+    text = (
+        prose
+        + '\n<tool_call>\n{"name": "write_file", "arguments": {"path": "c.py", "content": "x = 1\\n"}}\n</tool_call><|im_end|>'
+    )
+    out = repair_response(request(), response(text))
+    assert out.response["choices"][0]["message"]["content"] == prose
+    assert out.removed == {0: [(len(prose), len(text))]}
+    assert calls_of(out.response) == [("write_file", {"path": "c.py", "content": "x = 1\n"})]
+
+
+def test_lone_surrogates_do_not_break_serialisation():
+    # review 3 L1 (library side): repair works; the proxy serialises safely
+    from toolfix.proxy import dump_json
+    from toolfix.sse import completion_to_chunks, encode_events
+
+    text = '<tool_call>{"name": "write_file", "arguments": {"path": "s.txt", "content": "\\ud83d half"}}</tool_call>'
+    out = repair_response(request(), response(text))
+    body = dump_json(out.response)
+    assert json.loads(body)["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "write_file"
+    encode_events(completion_to_chunks(out.response))  # must not raise

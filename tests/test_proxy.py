@@ -200,7 +200,7 @@ def test_upstream_unreachable_gives_502(make_proxy):
         assert r.status_code == 502
         assert r.json()["error"]["type"] == "upstream_unreachable"
     assert p.app.stats.upstream_errors == 2
-    lines = p.log_lines(2)
+    lines = p.wait_for_log("502 GET /v1/models")
     assert f"502 POST /v1/chat/completions model=x upstream error: could not connect to upstream {dead}" in lines[0]
     assert f"502 GET /v1/models upstream error: could not connect to upstream {dead}" in lines[1]
 
@@ -228,7 +228,7 @@ def test_auth_header_reaches_upstream_on_chat_path_and_is_never_logged(proxy, fa
     client(proxy).chat.completions.create(model="hermes", messages=MESSAGES, tools=TOOLS)
     headers = {k.lower(): v for k, v in fake.requests[-1]["headers"].items()}
     assert headers["authorization"] == "Bearer sk-local-test"
-    log = "\n".join(proxy.log_lines(1))
+    log = "\n".join(proxy.wait_for_log("model=hermes"))
     assert "model=hermes" in log
     assert "sk-local-test" not in log
     assert "src/app.py" not in log  # no content without --log-content
@@ -278,7 +278,8 @@ def test_stats_and_log_lines(proxy):
     assert stats["formats"] == {"hermes": 1}
     assert stats["tool_requests"] == 3 and stats["chat_completions"] == 4
     assert stats["version"] == "0.1.0"
-    log = proxy.log_lines(4)
+    log = proxy.wait_for_log("no tools, passthrough")
+    assert len(log) == 4
     assert (
         "toolfix: 200 POST /v1/chat/completions model=hermes stream=no repaired format=hermes calls=1 retries=0"
         in log[0]
@@ -290,7 +291,7 @@ def test_stats_and_log_lines(proxy):
 def test_log_content_flag(make_proxy):
     p = make_proxy(log_content=True)
     client(p).chat.completions.create(model="hermes", messages=MESSAGES, tools=TOOLS)
-    log = "\n".join(p.log_lines(4))
+    log = "\n".join(p.wait_for_log("tool_calls after:"))
     assert "content before:" in log and "tool_calls after:" in log and "src/app.py" in log
 
 
@@ -333,7 +334,7 @@ def test_model_name_is_sanitised_in_log(proxy):
         proxy.url + "/v1/chat/completions",
         json={"model": "evil\x1b[31m name\n", "messages": MESSAGES, "tools": TOOLS},
     )
-    line = proxy.log_lines(1)[-1]
+    line = proxy.wait_for_log("model=evil")[-1]
     assert "model=evil?[31m?name?" in line and "\x1b" not in line
 
 
@@ -374,7 +375,7 @@ def test_client_disconnect_cancels_buffered_tool_request(proxy, fake):
             timeout=httpx.Timeout(0.7),
         )
     assert _wait_event(fake, "slow-cancel") == "aborted"
-    lines = proxy.log_lines(1)
+    lines = proxy.wait_for_log("client disconnected, upstream request cancelled")
     assert any("client disconnected, upstream request cancelled" in line for line in lines)
     assert proxy.app.stats.client_disconnects == 1
 
@@ -475,3 +476,30 @@ def test_crlf_through_the_proxy_raw_bytes(proxy, fake):
             for tc in ch.delta.tool_calls or []:
                 args += tc.function.arguments or ""
     assert content == "I'll run it." and json.loads(args) == {"command": "dir"}
+
+
+# -- review round 3 regressions ------------------------------------------------
+
+
+def test_short_upstream_body_is_truncated_not_crashed(proxy, fake):
+    # review 3 L3: the client sees a truncated body; toolfix logs one line
+    with pytest.raises(httpx.RemoteProtocolError):
+        httpx.get(proxy.url + "/short")
+    lines = proxy.wait_for_log("GET /short upstream stream broke")
+    assert any("upstream stream broke: RemoteProtocolError" in line for line in lines)
+
+
+@pytest.mark.parametrize("model", ["surrogate", "surrogate-think"])
+def test_lone_surrogate_in_upstream_reply(proxy, model):
+    # review 3 L1: no 500 when the (valid JSON) reply holds a lone surrogate
+    for stream in (False, True):
+        r = httpx.post(
+            proxy.url + "/v1/chat/completions",
+            json={"model": model, "messages": MESSAGES, "tools": TOOLS, "stream": stream},
+        )
+        assert r.status_code == 200
+        if stream:
+            events = parse_sse(r.content)
+            assert events[-1] == "[DONE]"
+        else:
+            r.json()

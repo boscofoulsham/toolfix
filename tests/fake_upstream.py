@@ -224,6 +224,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._json(200, {"method": "DELETE", "path": self.path, "body": raw.decode()})
 
     def do_GET(self) -> None:
+        if self.path.startswith("/short"):
+            # declares more bytes than it sends, then closes (review 3 L3)
+            self.send_response(200)
+            self.send_header("content-type", "text/plain")
+            self.send_header("content-length", "1000")
+            self.end_headers()
+            self.wfile.write(b"only 17 bytes ...")
+            self.wfile.flush()
+            self.close_connection = True
+            return
         if self.path.startswith("/cookie"):
             self._json(200, {"ok": True}, extra={"set-cookie": "session=abc123; Path=/"})
             return
@@ -286,6 +296,19 @@ class _Handler(BaseHTTPRequestHandler):
         if model == "gzip-hermes":
             body = gzip.compress(json.dumps(completion(model, SCENARIOS["hermes"]["message"])).encode())
             self._send(200, body, extra={"content-encoding": "gzip"})
+            return
+        if model in ("surrogate", "surrogate-think"):
+            # valid JSON holding a lone UTF-16 surrogate escape (review 3 L1)
+            content = (
+                b'<tool_call>{\\"name\\": \\"read_file\\", \\"arguments\\": {\\"path\\": \\"\\\\ud83d.txt\\"}}</tool_call>'
+                if model == "surrogate"
+                else b"<think>x</think>\\ud83d ok"
+            )
+            body = (
+                b'{"id":"chatcmpl-s","object":"chat.completion","created":1,"model":"s","choices":[{"index":0,'
+                b'"message":{"role":"assistant","content":"' + content + b'"},"finish_reason":"stop"}]}'
+            )
+            self._send(200, body)
             return
         if model == "qwen-xml-crlf":
             # raw bytes with JSON-escaped CRLF line endings, as a server would send them

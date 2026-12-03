@@ -56,11 +56,12 @@ add(
 TRICKY_XML = (
     'PARAM = re.compile(r"<parameter=(\\w+)>(.*?)</parameter>")\n# a </function> mid-line is fine\nEND = "</function>"'
 )
+# Since round 3 this is refused: the value contains <parameter=...> and
+# </parameter> text, which vLLM's boundaries would split (review 3 N6).
 add(
     "R03",
-    "call",
+    "unparsed",
     "<tool_call>\n" + qxml_fn("write_file", {"path": "xmlre.py", "content": TRICKY_XML}) + "\n</tool_call>",
-    ([("write_file", {"path": "xmlre.py", "content": TRICKY_XML})], None),
 )
 MIXED = f'Example call:\n\n{B}json\n{{"name": "x"}}\n{B}\n\n<function=x> and </think> are both literal here.\n'
 add(

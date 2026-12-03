@@ -337,6 +337,25 @@ _NOT_REASONING = re.compile(r"`|<tool_call|<function=|\[TOOL_CALLS\]|<\||<｜|<s
 REASONING_MODES = ("leading", "lone-close")
 
 
+def _reasoning_close(text: str, inner: int) -> int:
+    """Position of the ``</think>`` that ends a leading block, or -1.
+
+    Like vLLM's qwen3 parser this is the first ``</think>``, except that one
+    written inside a code span in the reasoning (`` `</think>` ``, the model
+    talking about the tag) does not count.
+    """
+    pos = text.find("</think>", inner)
+    while pos != -1:
+        line_start = max(text.rfind("\n", inner, pos) + 1, inner)
+        line_end = text.find("\n", pos)
+        line_end = len(text) if line_end == -1 else line_end
+        rel = pos - line_start
+        if not any(a < rel < b for a, b in inline_code_spans(text[line_start:line_end])):
+            return pos
+        pos = text.find("</think>", pos + 1)
+    return -1
+
+
 def find_think_regions(text: str, mode: str = "leading") -> list[tuple[int, int, int, int]]:
     """Return the leading reasoning block as ``(start, end, inner_start, inner_end)``.
 
@@ -357,10 +376,19 @@ def find_think_regions(text: str, mode: str = "leading") -> list[tuple[int, int,
     lead = len(text) - len(text.lstrip())
     if text.startswith("<think>", lead):
         inner = lead + len("<think>")
-        close = text.find("</think>", inner)
+        close = _reasoning_close(text, inner)
         if close == -1:
             return [(lead, len(text), inner, len(text))]
         return [(lead, close + len("</think>"), inner, close)]
+    for opener in ("<|channel|>analysis<|message|>", "<|start|>assistant<|channel|>analysis<|message|>"):
+        if text.startswith(opener, lead):
+            # gpt-oss harmony: a leading analysis message is reasoning
+            # (https://developers.openai.com/cookbook/articles/openai-harmony)
+            inner = lead + len(opener)
+            close = text.find("<|end|>", inner)
+            if close == -1:
+                return [(lead, len(text), inner, len(text))]
+            return [(lead, close + len("<|end|>"), inner, close)]
     if text.startswith("<|channel>thought", lead):
         inner = lead + len("<|channel>thought")
         close = text.find("<channel|>", inner)
@@ -660,11 +688,12 @@ def extract_mistral(text: str, ctx: Context) -> Extraction:
 #   <tool_call>\n<function=f>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>
 # Parameter values are raw text; like vLLM, one leading and one trailing
 # newline is removed and the value is converted using the tool's JSON schema.
-# Values are parsed by structure, like vLLM's parser: a value ends at the
-# </parameter> that is followed by the next <parameter=...> or by the end of
-# the function, and a function ends at the </function> that is followed by
-# </tool_call>, another <function=...> or the end of the reply. So values that
-# contain <tool_call>, <function=...> or even </parameter> text survive.
+# Parameter boundaries follow vLLM's parser exactly (a value ends at the first
+# </parameter> or at the next <parameter=); a repeated or undeclared parameter
+# name is refused rather than allowed to override an earlier value. A function
+# ends at the </function> that is followed by </tool_call>, another
+# <function=...> or the end of the reply, so values that contain <tool_call>
+# or <function=...> text survive.
 # Qwen3-Coder sometimes drops the opening <tool_call> (QwenLM/Qwen3-Coder#475),
 # so a bare <function=...>...</function> is accepted when the name matches.
 #
@@ -754,8 +783,20 @@ def _xml_value(raw: str, prop: Any, repairs: list[str]) -> Any:
     return raw  # leave as text; schema validation reports the mismatch
 
 
-def _xml_params(text: str, start: int, stop: int, props: dict[str, Any], repairs: list[str]) -> dict[str, Any]:
-    """Parse ``<parameter=K>V</parameter>`` pairs in ``text[start:stop]`` by structure."""
+def _xml_params(text: str, start: int, stop: int, schema: dict[str, Any], repairs: list[str]) -> dict[str, Any]:
+    """Parse ``<parameter=K>V</parameter>`` pairs in ``text[start:stop]``.
+
+    Boundaries follow vLLM's qwen3coder parser exactly: a value ends at the
+    first ``</parameter>``, or where the next ``<parameter=`` begins, or at the
+    end of the function. Where vLLM would quietly let a later parameter
+    override an earlier one (a value that itself contains ``</parameter>`` or
+    ``<parameter=`` text), this refuses instead: a repeated name, an undeclared
+    name, or stray text between parameters makes the call unparsed, so a
+    write is never redirected or truncated.
+    """
+    props = schema.get("properties")
+    props = props if isinstance(props, dict) else {}
+    extra_ok = not props or schema.get("additionalProperties") not in (None, False)
     args: dict[str, Any] = {}
     i = _skip_ws(text, start, stop)
     while i < stop:
@@ -763,29 +804,20 @@ def _xml_params(text: str, start: int, stop: int, props: dict[str, Any], repairs
         if not m:
             raise _Bad(f"unexpected text inside <function=...>: {text[i : min(stop, i + 40)]!r}")
         key = m.group(1).strip()
+        if key in args:
+            raise _Bad(f"parameter {key!r} appears twice (a value may contain parameter markup)")
+        if key not in props and not extra_ok:
+            raise _Bad(f"parameter {key!r} is not in the tool's schema")
         value_start = m.end()
-        value_end = next_i = -1
-        j = value_start
-        while True:
-            j = text.find(_PARAM_CLOSE, j, stop)
-            if j == -1:
-                break
-            k = _skip_ws(text, j + len(_PARAM_CLOSE), stop)
-            if k >= stop or _PARAM_OPEN.match(text, k, stop):
-                value_end, next_i = j, k
-                break
-            j += 1
-        if value_end == -1:
-            # vLLM tolerates a missing </parameter>: the value runs to the next
-            # parameter that starts a line, or to the end of the function.
-            nxt = _NEXT_PARAM_LINE.search(text, value_start, stop)
-            value_end = nxt.start() + 1 if nxt else stop
-            if text.find(_PARAM_CLOSE, value_start, value_end) != -1:
-                raise _Bad("unexpected text after </parameter>")
-            next_i = _skip_ws(text, value_end, stop)
+        close = text.find(_PARAM_CLOSE, value_start, stop)
+        nxt = text.find("<parameter=", value_start, stop)
+        if close != -1 and (nxt == -1 or close < nxt):
+            value_end, i = close, _skip_ws(text, close + len(_PARAM_CLOSE), stop)
+        else:
+            value_end = nxt if nxt != -1 else stop
+            i = value_end
             repairs.append("missing </parameter>")
         args[key] = _xml_value(text[value_start:value_end], props.get(key), repairs)
-        i = next_i
     return args
 
 
@@ -823,9 +855,8 @@ def _function_block(
             raise _Bad("unexpected text after the JSON arguments in <function=...>")
         repairs.extend(fixed)
         return "llama_function_tag", resolved, _parse_args(value, ctx, repairs), end
-    props = ctx.tools.schema(resolved).get("properties")
-    props = props if isinstance(props, dict) else {}
-    return "qwen3_coder_xml", resolved, _xml_params(text, body_start, body_end, props, repairs), end
+    schema = ctx.tools.schema(resolved)
+    return "qwen3_coder_xml", resolved, _xml_params(text, body_start, body_end, schema, repairs), end
 
 
 def _parse_json_sequence(
@@ -945,9 +976,10 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
         if ctx.tools.resolve(m.group(1).strip()) is None:
             continue  # weak evidence without the wrapper: ignore, do not flag
         repairs = []
+        fe = _first_end_after(func_ends, m.end())
+        if fe is None:
+            continue  # unclosed and unwrapped: not confident it is a call
         try:
-            if _first_end_after(func_ends, m.end()) is None:
-                continue  # unclosed and unwrapped: not confident it is a call
             fmt, name, args, end = _function_block(text, m.start(), ctx, repairs, func_ends)
             k = _skip_ws(text, end)
             if text.startswith(_TC_CLOSE, k):
@@ -958,7 +990,8 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
             bare_until = end
         except _Bad as exc:
             out.failures.append(Failure("function_tag", m.start(), str(exc)))
-            bare_until = m.end()
+            # skip any <function= inside this broken block (keeps this linear)
+            bare_until = fe.end()
     out.calls.sort(key=lambda c: c.start)
     return out
 
@@ -989,10 +1022,11 @@ def extract_python_tag(text: str, ctx: Context) -> Extraction:
         if j < len(text) and text[j] in "{[":
             repairs: list[str] = []
             try:
-                stop = nxt if nxt != -1 else len(text)
-                segment = _LLAMA_LEFTOVER.sub(lambda m: " " * len(m.group(0)), text[j:stop])
-                parsed, used = _parse_json_sequence(segment, ctx, repairs, stop_at_text=True)
-                end = j + used
+                # The JSON is parsed verbatim from the raw text: tokens such as
+                # <|eot_id|> inside argument strings are part of the arguments.
+                # Parsing stops at the first character that cannot continue a
+                # JSON sequence (for example the <|eom_id|> after it).
+                parsed, end = _parse_json_sequence(text, ctx, repairs, stop_at_text=True, start=j)
                 for k, (name, args) in enumerate(parsed):
                     out.calls.append(Call("llama_json", name, args, pos if k == 0 else end, end, list(repairs)))
             except _Bad as exc:
@@ -1198,40 +1232,162 @@ _END_TOKENS = re.compile(
 )
 
 
-def strip_end_tokens(text: str) -> str:
-    """Remove leaked end-of-turn tokens from prose left after a repair."""
-    return _END_TOKENS.sub("", text)
+_TRAILING_RUN = re.compile(
+    r"(?:[ \t\r\n]+|"
+    + _END_TOKENS.pattern
+    + "|"
+    + _ds("tool calls end")
+    + "|"
+    + _ds("tool calls begin")
+    + "|"
+    + _ds("end of sentence")
+    + ")*"
+)
+_PRE_CALL_TOKEN = re.compile(_ds("tool calls begin") + r"$")
+
+
+def removal_span(text: str, ex: Extraction, limit: int | None = None) -> tuple[int, int]:
+    """The one span to delete from ``text`` for the recovered calls.
+
+    It covers the call markup itself, the whitespace that joins it to the
+    prose before it, anything between the calls (only whitespace or
+    end-of-turn tokens can be there, see ``_filter_position``) and the run of
+    whitespace and end-of-turn tokens right after the last call. Nothing
+    else in the reply is touched.
+    """
+    limit = len(text) if limit is None else limit
+    start = min(c.start for c in ex.calls)
+    last = max(c.end for c in ex.calls)
+    while True:
+        s2 = start
+        while s2 > 0 and text[s2 - 1] in " \t\r\n":
+            s2 -= 1
+        m = _PRE_CALL_TOKEN.search(text, max(0, s2 - 40), s2)
+        if m:
+            start = m.start()
+            continue
+        start = s2
+        break
+    m2 = _TRAILING_RUN.match(text, last, limit)
+    end = m2.end() if m2 else last
+    return start, max(end, last)
 
 
 _SENTENCE_END = ".!?:。：！？"
 
 
+_MD = None
+
+
+def _markdown() -> Any:
+    global _MD
+    if _MD is None:
+        from markdown_it import MarkdownIt
+
+        # Only block structure is needed (code blocks and the extent of each
+        # inline block); code spans are found by _code_spans, so the costly
+        # inline phase is switched off.
+        _MD = MarkdownIt("commonmark").disable("inline")
+    return _MD
+
+
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+
+def code_regions(text: str) -> list[tuple[int, int]]:
+    """Character ranges of code in ``text``, found with a CommonMark parser.
+
+    Fenced and indented code blocks come from markdown-it-py's block tokens
+    (``fence``, ``code_block``), so blocks nested in lists and block quotes
+    are found as CommonMark defines them
+    (https://spec.commonmark.org/0.31.2/#indented-code-blocks). Code spans
+    are found inside each inline block (paragraph, heading) with the
+    CommonMark backtick-string rule, across line breaks.
+    """
+    line_starts = [0] + [m.end() for m in _LINE_BREAK.finditer(text)]
+    line_starts.append(len(text) + 1)
+
+    def char_range(first: int, last: int) -> tuple[int, int]:
+        return line_starts[first], min(line_starts[min(last, len(line_starts) - 1)], len(text))
+
+    regions: list[tuple[int, int]] = []
+    for tok in _markdown().parse(text):
+        if tok.map is None:
+            continue
+        if tok.type in ("fence", "code_block"):
+            regions.append(char_range(tok.map[0], tok.map[1]))
+        elif tok.type == "inline" and "`" in tok.content:
+            a, b = char_range(tok.map[0], tok.map[1])
+            regions.extend(_code_spans(text, a, b))
+    regions.sort()
+    return regions
+
+
+_BACKTICK_RUN = re.compile(r"`+")
+
+
+def _code_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """CommonMark code spans in ``text[start:end]`` (one inline block).
+
+    A backtick string opens a span that ends at the next backtick string of
+    the same length; a backslash before an opener escapes its first backtick.
+    Linear: each run is paired with the next run of equal length.
+    """
+    runs: list[tuple[int, int, bool]] = []
+    for m in _BACKTICK_RUN.finditer(text, start, end):
+        a, b = m.start(), m.end()
+        slashes = 0
+        k = a - 1
+        while k >= start and text[k] == "\\":
+            slashes += 1
+            k -= 1
+        runs.append((a, b, slashes % 2 == 1))
+    nxt: list[int | None] = [None] * len(runs)
+    last: dict[int, int] = {}
+    for i in range(len(runs) - 1, -1, -1):
+        length = runs[i][1] - runs[i][0]
+        nxt[i] = last.get(length)
+        last[length] = i
+    spans: list[tuple[int, int]] = []
+    i = 0
+    while i < len(runs):
+        a, _, escaped = runs[i]
+        if escaped:
+            i += 1  # an escaped opener is literal text (conservatively)
+            continue
+        j = nxt[i]
+        if j is None:
+            i += 1
+            continue
+        spans.append((a, runs[j][1]))
+        i = j + 1
+    return spans
+
+
 def _filter_code(text: str, ex: Extraction) -> Extraction:
-    """Drop calls/failures inside inline code or any fenced code block.
+    """Drop calls/failures that start inside code (CommonMark rules).
 
     Calls shown inside code are examples, never calls (fenced JSON that is
-    the whole reply is handled by ``extract_fenced``).
+    the whole reply is handled by ``extract_fenced``). The calls' own text is
+    masked first, so their arguments cannot open or close code.
     """
-    call_spans = [(c.start, c.end) for c in ex.calls]
-    fences = find_fences(text, skip=call_spans)
-    fence_starts = [f.inner_start for f in fences]
-    # Backticks inside a call's own text must not open or close a code span.
-    code_spans = inline_code_spans(mask(text, call_spans))
-    code_starts = [a for a, _ in code_spans]
-
-    # Indented code blocks: a call's own lines never decide this (masked out),
-    # only the line its markup starts on.
-    indented = indented_code_spans(text, fences)
-    indented_starts = [a for a, _ in indented]
+    if not ex.calls and not ex.failures:
+        return ex
+    masked = text
+    if ex.calls:
+        chars = list(text)
+        for c in ex.calls:
+            for i in range(c.start, min(c.end, len(chars))):
+                if chars[i] not in "\r\n":
+                    chars[i] = "x"
+        masked = "".join(chars)
+    regions = code_regions(masked)
+    starts = [a for a, _ in regions]
 
     def in_code(pos: int) -> bool:
-        if _inside(code_spans, code_starts, pos):
-            return True
-        k = bisect.bisect_right(indented_starts, pos) - 1
-        if k >= 0 and indented[k][0] <= pos <= indented[k][1]:
-            return True
-        k = bisect.bisect_right(fence_starts, pos) - 1
-        return k >= 0 and fences[k].start <= pos < fences[k].end
+        # Code blocks and code spans never overlap, so one bisect is enough.
+        k = bisect.bisect_right(starts, pos) - 1
+        return k >= 0 and regions[k][0] <= pos < regions[k][1]
 
     kept = Extraction(extra_spans=list(ex.extra_spans), cleanups=list(ex.cleanups))
     kept.calls = [c for c in ex.calls if not in_code(c.start)]
@@ -1245,12 +1401,23 @@ def _clean(text: str, ex: Extraction) -> str:
     return _END_TOKENS.sub("", text)
 
 
-def _starts_cleanly(text: str, pos: int, ex: Extraction, window: int | None = None) -> bool:
+def _starts_cleanly(
+    text: str, pos: int, ex: Extraction, window: int | None = None, original: str | None = None
+) -> bool:
     """A call must start the reply, a line, or follow the end of a sentence.
 
     Rejects markup quoted mid-sentence ("Qwen emits <tool_call>... and ...").
     ``window`` bounds the look-back (used for failures, to stay linear).
     """
+    src = text if original is None else original
+    floor = max(0, pos - 512)  # bounded look-back keeps this linear overall
+    line_start = max(src.rfind("\n", floor, pos), src.rfind("\r", floor, pos), floor - 1) + 1
+    indent = src[line_start:pos]
+    if not indent.strip(" \t") and len(indent.expandtabs(4)) >= 4:
+        # Markup indented by 4+ columns is an example (indented or list-nested
+        # code, or a list continuation); real calls start at column 0 or after
+        # prose on their line.
+        return False
     lo = 0 if window is None else max(0, pos - window)
     before = _clean(text[lo:pos], ex).rstrip(" \t\r")
     return not before.strip() or before[-1] == "\n" or before[-1] in _SENTENCE_END
@@ -1266,7 +1433,7 @@ def _filter_position(text: str, ex: Extraction) -> Extraction:
     # A failure right after a parsed call (e.g. a second <tool_call> naming an
     # unknown tool) still starts cleanly: mask the calls before looking back.
     masked = mask(text, [(c.start, c.end) for c in ex.calls]) if ex.failures else text
-    failures = [f for f in ex.failures if _starts_cleanly(masked, f.start, ex, window=512)]
+    failures = [f for f in ex.failures if _starts_cleanly(masked, f.start, ex, window=512, original=text)]
     if not ex.calls:
         return Extraction(failures=failures, cleanups=ex.cleanups)
     spans = sorted((c.start, c.end) for c in ex.calls if c.end > c.start)

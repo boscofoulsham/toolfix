@@ -153,6 +153,15 @@ def _sum_usage(usages: list[Any]) -> dict[str, Any] | None:
     return total or None
 
 
+def dump_json(obj: Any) -> bytes:
+    """Serialise JSON as UTF-8; lone surrogates (valid in JSON escapes, not in
+    UTF-8) fall back to ASCII escapes instead of failing."""
+    try:
+        return json.dumps(obj, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return json.dumps(obj).encode()
+
+
 def _error_body(status: int, message: str, kind: str) -> tuple[int, bytes]:
     body = {"error": {"message": message, "type": kind, "code": status}}
     return status, json.dumps(body).encode()
@@ -166,6 +175,8 @@ class ToolfixApp:
         self.stats = Stats()
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        #: requests being handled right now (including their final log line)
+        self.in_flight = 0
         self.options = Options(
             strip_think=config.strip_think, strict_schema=config.strict_schema, reasoning=config.reasoning
         )
@@ -175,6 +186,8 @@ class ToolfixApp:
         if self.config.quiet:
             return
         stream = self.config.log_stream or sys.stderr
+        # Model text can hold lone surrogates; never let logging fail a request.
+        line = line.encode("utf-8", "backslashreplace").decode("utf-8")
         print(f"toolfix: {line}", file=stream, flush=True)
 
     @property
@@ -240,6 +253,13 @@ class ToolfixApp:
                     return
         if scope["type"] != "http":
             return
+        self.in_flight += 1
+        try:
+            await self._handle(scope, receive, send)
+        finally:
+            self.in_flight -= 1
+
+    async def _handle(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         started = time.monotonic()
         self.stats.requests += 1
         method = scope["method"]
@@ -268,13 +288,19 @@ class ToolfixApp:
                 break
         return b"".join(chunks)
 
-    async def _send(self, send: Any, status: int, headers: list[tuple[str, str]], body: bytes) -> None:
+    async def _send(
+        self, send: Any, status: int, headers: list[tuple[str, str]], body: bytes, log: str | None = None
+    ) -> None:
+        """Send a whole response. ``log`` is written before the body goes out,
+        so the line exists by the time the client has the response."""
         raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers]
         await send({"type": "http.response.start", "status": status, "headers": raw_headers})
+        if log:
+            self._log(log)
         await send({"type": "http.response.body", "body": body})
 
     async def _send_json(self, send: Any, status: int, obj: Any, extra: list[tuple[str, str]] | None = None) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode()
+        body = dump_json(obj)
         headers = [("content-type", "application/json"), ("content-length", str(len(body)))]
         await self._send(send, status, headers + (extra or []), body)
 
@@ -293,21 +319,28 @@ class ToolfixApp:
         _, body = _error_body(status, f"toolfix: {msg}", kind)
         return status, body, msg
 
-    async def _stream_back(self, send: Any, resp: httpx.Response, label: str) -> None:
-        """Relay a streamed upstream response byte for byte (raw, still encoded)."""
+    async def _stream_back(self, send: Any, resp: httpx.Response, label: str, started: float, suffix: str) -> None:
+        """Relay a streamed upstream response byte for byte (raw, still encoded).
+
+        The log line is written before the final (empty) body message. If the
+        upstream breaks off mid-body, the response is left incomplete so the
+        server closes the connection and the client sees a truncated body.
+        """
         try:
             out_headers = _filter_headers(resp.headers.raw, set())
             raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in out_headers]
             await send({"type": "http.response.start", "status": resp.status_code, "headers": raw_headers})
             async for chunk in resp.aiter_raw():
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
-            await send({"type": "http.response.body", "body": b""})
         except httpx.HTTPError as exc:
             self.stats.upstream_errors += 1
-            self._log(f"{label} upstream stream broke: {type(exc).__name__}")
-            await send({"type": "http.response.body", "body": b""})
+            self._log(f"{resp.status_code} {label} upstream stream broke: {type(exc).__name__}")
+            return
         finally:
             await resp.aclose()
+        ms = int((time.monotonic() - started) * 1000)
+        self._log(f"{resp.status_code} {label} {suffix} {ms}ms")
+        await send({"type": "http.response.body", "body": b""})
 
     # -- pass-through ----------------------------------------------------------
     async def _passthrough(
@@ -348,12 +381,10 @@ class ToolfixApp:
             resp = await self.client.send(req, stream=True)
         except Exception as exc:  # httpx errors, bad header values, protocol errors
             status, body, msg = self._upstream_error(exc)
-            await self._send(send, status, [("content-type", "application/json")], body)
-            self._log(f"{status} {label} upstream error: {msg}")
+            line = f"{status} {label} upstream error: {msg}"
+            await self._send(send, status, [("content-type", "application/json")], body, log=line)
             return
-        await self._stream_back(send, resp, label)
-        ms = int((time.monotonic() - started) * 1000)
-        self._log(f"{resp.status_code} {label} passthrough {ms}ms")
+        await self._stream_back(send, resp, label, started, "passthrough")
 
     # -- chat completions ------------------------------------------------------
     async def _chat(self, scope: dict[str, Any], body: bytes, send: Any, started: float) -> None:
@@ -377,7 +408,7 @@ class ToolfixApp:
         headers = _filter_headers(scope["headers"], {"host", "content-length", "accept-encoding", "accept"})
         headers += [("accept", "application/json"), ("accept-encoding", "identity")]
         model = _safe(request.get("model", "?"))
-        stream = _SSEWriter(send, self.config.keepalive if wants_stream else 0)
+        stream = _SSEWriter(send, self.config.keepalive if wants_stream else 0, self._log)
         # A streaming client gets keep-alives instead of a read timeout; the
         # request still ends if the client disconnects.
         timeout = httpx.Timeout(None, connect=10.0) if stream.keepalive else None
@@ -390,27 +421,39 @@ class ToolfixApp:
                 resp = await stream.wait(self._post(scope, payload, headers, timeout))
             except httpx.HTTPError as exc:
                 status, err, msg = self._upstream_error(exc)
-                await stream.finish_error(status, err, [("content-type", "application/json")])
-                self._log(f"{status} POST {scope['path']} model={model} upstream error: {msg}")
+                await stream.finish_error(
+                    status,
+                    err,
+                    [("content-type", "application/json")],
+                    log=f"{status} POST {scope['path']} model={model} upstream error: {msg}",
+                )
                 return
             if resp.status_code >= 400:
                 self.stats.upstream_errors += 1
-                await stream.finish_error(resp.status_code, resp.content, self._relay_headers(resp))
                 ms = int((time.monotonic() - started) * 1000)
-                self._log(f"{resp.status_code} POST {scope['path']} model={model} upstream error passed through {ms}ms")
+                await stream.finish_error(
+                    resp.status_code,
+                    resp.content,
+                    self._relay_headers(resp),
+                    log=f"{resp.status_code} POST {scope['path']} model={model} upstream error passed through {ms}ms",
+                )
                 return
             ctype = resp.headers.get("content-type", "")
             try:
                 data = assemble_stream(resp.content) if "text/event-stream" in ctype else json.loads(resp.content)
             except (ValueError, RecursionError):
-                await stream.finish_error(resp.status_code, resp.content, self._relay_headers(resp))
-                self._log(
-                    f"{resp.status_code} POST {scope['path']} model={model} non-JSON upstream body passed through"
+                await stream.finish_error(
+                    resp.status_code,
+                    resp.content,
+                    self._relay_headers(resp),
+                    log=f"{resp.status_code} POST {scope['path']} model={model} non-JSON upstream body passed through",
                 )
                 return
             if isinstance(data, dict):
                 usages.append(data.get("usage"))
-            outcome = repair_response(request, data, self.options)
+            # Parsing is CPU work: run it off the event loop so one large reply
+            # does not stall other proxied requests.
+            outcome = await asyncio.to_thread(repair_response, request, data, self.options)
             if self.config.log_content:
                 self._log_content(data, outcome)
             if outcome.empty and attempts <= self.config.retries:
@@ -434,6 +477,19 @@ class ToolfixApp:
         if attempts > 1:
             extra.append(("x-toolfix-retries", str(attempts - 1)))
         keep = _filter_headers(resp.headers.raw, {"content-length", "content-encoding", "content-type"})
+        what = outcome.status
+        if outcome.formats:
+            what += f" format={','.join(outcome.formats)}"
+        if outcome.calls:
+            what += f" calls={outcome.calls}"
+        if outcome.empty:
+            what += " empty"
+        stream_note = "yes" if wants_stream else "no"
+        ms = int((time.monotonic() - started) * 1000)
+        line = (
+            f"{resp.status_code} POST {scope['path']} model={model} stream={stream_note} "
+            f"{what} retries={attempts - 1} {ms}ms"
+        )
         if wants_stream:
             self.stats.streams_reemitted += 1
             if isinstance(result, dict) and isinstance(result.get("choices"), list):
@@ -443,30 +499,17 @@ class ToolfixApp:
                 # send it as one event so the client's SDK can raise it.
                 body_out = encode_events([result])
             hdrs = keep + [("content-type", "text/event-stream; charset=utf-8"), ("cache-control", "no-cache")]
-            await stream.finish(resp.status_code, hdrs + extra, body_out)
+            await stream.finish(resp.status_code, hdrs + extra, body_out, log=line)
         else:
             if result is outcome.response and not outcome.changed and attempts == 1:
                 # Nothing to repair: the upstream body, byte for byte.
                 body_out = resp.content
                 ctype_out = resp.headers.get("content-type", "application/json")
             else:
-                body_out = json.dumps(result, ensure_ascii=False).encode()
+                body_out = dump_json(result)
                 ctype_out = "application/json"
             hdrs = keep + [("content-type", ctype_out), ("content-length", str(len(body_out)))]
-            await self._send(send, resp.status_code, hdrs + extra, body_out)
-        ms = int((time.monotonic() - started) * 1000)
-        what = outcome.status
-        if outcome.formats:
-            what += f" format={','.join(outcome.formats)}"
-        if outcome.calls:
-            what += f" calls={outcome.calls}"
-        if outcome.empty:
-            what += " empty"
-        stream_note = "yes" if wants_stream else "no"
-        self._log(
-            f"{resp.status_code} POST {scope['path']} model={model} stream={stream_note} "
-            f"{what} retries={attempts - 1} {ms}ms"
-        )
+            await self._send(send, resp.status_code, hdrs + extra, body_out, log=line)
 
     async def _post(
         self, scope: dict[str, Any], payload: bytes, headers: list[tuple[str, str]], timeout: httpx.Timeout | None
@@ -520,13 +563,12 @@ class ToolfixApp:
             resp = await self.client.send(req, stream=True)
         except Exception as exc:  # httpx errors, bad header values, protocol errors
             status, err, msg = self._upstream_error(exc)
-            await self._send(send, status, [("content-type", "application/json")], err)
-            self._log(f"{status} {label} upstream error: {msg}")
+            await self._send(
+                send, status, [("content-type", "application/json")], err, log=f"{status} {label} upstream error: {msg}"
+            )
             return
-        await self._stream_back(send, resp, label)
-        ms = int((time.monotonic() - started) * 1000)
         model = _safe(request.get("model", "?")) if isinstance(request, dict) else "?"
-        self._log(f"{resp.status_code} {label} model={model} no tools, passthrough {ms}ms")
+        await self._stream_back(send, resp, label, started, f"model={model} no tools, passthrough")
 
 
 class _SSEWriter:
@@ -538,8 +580,9 @@ class _SSEWriter:
     which OpenAI SDKs raise as an API error.
     """
 
-    def __init__(self, send: Any, keepalive: float) -> None:
+    def __init__(self, send: Any, keepalive: float, log: Any = None) -> None:
         self.send = send
+        self.log = log or (lambda line: None)
         self.keepalive = keepalive
         self.started = False
 
@@ -564,19 +607,23 @@ class _SSEWriter:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
 
-    async def finish(self, status: int, headers: list[tuple[str, str]], body: bytes) -> None:
-        if self.started:
-            await self.send({"type": "http.response.body", "body": body})
-            return
-        raw = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers]
-        raw.append((b"content-length", str(len(body)).encode()))
-        await self.send({"type": "http.response.start", "status": status, "headers": raw})
+    async def finish(self, status: int, headers: list[tuple[str, str]], body: bytes, log: str | None = None) -> None:
+        if not self.started:
+            raw = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers]
+            raw.append((b"content-length", str(len(body)).encode()))
+            await self.send({"type": "http.response.start", "status": status, "headers": raw})
+        if log:
+            self.log(log)
         await self.send({"type": "http.response.body", "body": body})
 
-    async def finish_error(self, status: int, body: bytes, headers: list[tuple[str, str]]) -> None:
+    async def finish_error(
+        self, status: int, body: bytes, headers: list[tuple[str, str]], log: str | None = None
+    ) -> None:
         if not self.started:
-            await self.finish(status, headers, body)
+            await self.finish(status, headers, body, log=log)
             return
+        if log:
+            self.log(log)
         try:
             payload = json.loads(body)
         except (ValueError, RecursionError):

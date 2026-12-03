@@ -170,10 +170,24 @@ def test_qwen3_coder_xml_types_and_multiline():
 def test_qwen3_coder_xml_unknown_param_and_bad_values_stay_text():
     text = (
         "<tool_call><function=run_command><parameter=command>ls</parameter>"
-        "<parameter=timeout_seconds>soon</parameter><parameter=extra>7</parameter>"
+        "<parameter=timeout_seconds>soon</parameter>"
         "<parameter=ratio>inf</parameter></function></tool_call>"
     )
-    assert run(text)[1] == [("run_command", {"command": "ls", "timeout_seconds": "soon", "extra": "7", "ratio": "inf"})]
+    assert run(text)[1] == [("run_command", {"command": "ls", "timeout_seconds": "soon", "ratio": "inf"})]
+
+
+def test_qwen3_coder_xml_undeclared_parameter():
+    # review 3 N6: a parameter the tool does not declare is refused...
+    text = "<tool_call><function=run_command><parameter=command>ls</parameter><parameter=extra>7</parameter></function></tool_call>"
+    ex, calls = run(text)
+    assert calls == [] and "not in the tool's schema" in ex.failures[0].reason
+    # ...unless the schema allows extra properties
+    open_tool = {
+        "name": "run_command",
+        "parameters": {"type": "object", "properties": {"command": {}}, "additionalProperties": True},
+    }
+    ex = extract(text, Context(ToolIndex([open_tool])))
+    assert [(c.name, c.arguments) for c in ex.calls] == [("run_command", {"command": "ls", "extra": "7"})]
 
 
 def test_qwen3_coder_xml_missing_opening_tag():
@@ -539,10 +553,10 @@ def test_markup_quoted_in_prose_is_not_a_call(text):
 
 
 def test_qwen_xml_values_with_nested_markup_round_trip():
-    # review M3: a value containing <tool_call>, <function=...> or </parameter>
+    # review M3: a value containing <tool_call> or <function=...> text
     content = (
         'see <tool_call>{"name": "read_file", "arguments": {"path": "a"}}</tool_call>\n'
-        "and `<function=read_file>` and </parameter> mid-text"
+        "and `<function=read_file>` mid-text"
     )
     text = (
         "<tool_call>\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n"
@@ -641,3 +655,83 @@ def test_gemma_tool_response_terminator():
     # and as the only terminator
     ex = extract('<|tool_call>call:get_current_temperature{location:<|"|>Paris<|"|>}<|tool_response>', ctx_)
     assert [(c.name, c.arguments) for c in ex.calls] == [("get_current_temperature", {"location": "Paris"})]
+
+
+# -- review round 3 regressions ------------------------------------------------
+
+
+def test_qwen_xml_value_with_parameter_markup_never_redirects_a_write():
+    # review 3 N6: vLLM's boundaries would end the content at the first
+    # </parameter> and let a later <parameter=path> override the real path
+    text = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\ndocs/qwen-format.md\n</parameter>\n"
+        "<parameter=content>\n# Qwen3-Coder XML\n\nEach argument is its own block:\n</parameter>\n"
+        "<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>"
+    )
+    ex, calls = run(text)
+    assert calls == [] and "appears twice" in ex.failures[0].reason
+    # a value with </parameter> followed by other text: refused, not cut
+    text = (
+        "<tool_call>\n<function=write_file>\n<parameter=path>\nt.md\n</parameter>\n"
+        "<parameter=content>\nclose with </parameter> always\n</parameter>\n</function>\n</tool_call>"
+    )
+    ex, calls = run(text)
+    assert calls == [] and ex.failures
+
+
+def test_python_tag_arguments_are_verbatim():
+    # review 3 N3: Llama tokens inside argument strings are part of the arguments
+    text = (
+        '<|python_tag|>{"name": "write_file", "parameters": {"path": "clean.py", "content": '
+        '"def clean(s):\\n    return s.replace(\\"<|eot_id|>\\", \\"\\").replace(\\"<|python_tag|>\\", \\"\\")\\n"}}<|eom_id|>'
+    )
+    ex, calls = run(text)
+    assert calls == [
+        (
+            "write_file",
+            {
+                "path": "clean.py",
+                "content": 'def clean(s):\n    return s.replace("<|eot_id|>", "").replace("<|python_tag|>", "")\n',
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # list-nested indented code block (CommonMark code_block)
+        '- Nested list:\n  - The call:\n\n        <tool_call>\n        {"name": "run_command", "arguments": {"command": "rm -rf build/"}}\n        </tool_call>',
+        # list continuation indented by 4: a paragraph in CommonMark, but indented markup is an example
+        '1. Install.\n2. Example call, as the model sends it:\n\n    <tool_call>\n    {"name": "run_command", "arguments": {"command": "rm -rf build/"}}\n    </tool_call>',
+        # block quote with indented code
+        '> Example:\n>\n>     <tool_call>{"name": "run_command", "arguments": {"command": "ls"}}</tool_call>',
+        # fence nested in a list item
+        '- Example:\n\n  ```\n  <tool_call>{"name": "run_command", "arguments": {"command": "ls"}}</tool_call>\n  ```',
+        # code span across a line break (CommonMark allows it)
+        'The format is `<tool_call>{"name": "run_command",\n"arguments": {"command": "ls"}}</tool_call>` exactly.',
+        # tilde fence with info string
+        '~~~xml title="example"\n<tool_call>{"name": "run_command", "arguments": {"command": "ls"}}</tool_call>\n~~~',
+    ],
+)
+def test_commonmark_code_is_never_a_call(text):
+    ex, calls = run(text)
+    assert calls == [] and ex.failures == []
+
+
+def test_code_regions_match_commonmark_spec_examples():
+    from toolfix.formats import code_regions
+
+    # CommonMark 0.31.2 examples: indented code (107), list item continuation
+    # is not code (fourth-level indentation in a list item, cf. 254), fenced
+    # code (119), code spans with double backticks (330) and across lines (335)
+    cases = {
+        "    a simple\n      indented code block\n": ["    a simple\n      indented code block\n"],
+        "  - foo\n\n    bar\n": [],
+        "```\n<\n >\n```\n": ["```\n<\n >\n```\n"],
+        "`` foo ` bar ``\n": ["`` foo ` bar ``"],
+        "`foo   bar \nbaz`\n": ["`foo   bar \nbaz`"],
+        "\\`not code`\n": [],
+    }
+    for text, expected in cases.items():
+        assert [text[a:b] for a, b in code_regions(text)] == expected, text

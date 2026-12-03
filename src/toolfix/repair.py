@@ -23,7 +23,7 @@ from .formats import (
     extract_tagged,
     find_think_regions,
     mask,
-    strip_end_tokens,
+    removal_span,
 )
 from .jsonrepair import JSONRepairError, loads
 from .schema import ToolIndex, coerce, tools_from_request, validate
@@ -41,8 +41,8 @@ def make_call_id(fmt: str = "") -> str:
     Mistral format get a 9-character id instead.
     """
     if fmt == "mistral":
-        return "".join(secrets.choice(_ALNUM) for _ in range(9))
-    return "call_" + "".join(secrets.choice(_ALNUM) for _ in range(24))
+        return "".join(_ALNUM[b % 62] for b in secrets.token_bytes(9))
+    return "call_" + "".join(_ALNUM[b % 62] for b in secrets.token_bytes(24))
 
 
 @dataclass
@@ -66,6 +66,10 @@ class Outcome:
     notes: list[str] = field(default_factory=list)
     #: no tool calls and no visible content: a candidate for a retry
     empty: bool = False
+    #: per choice index: spans deleted from the original ``content``
+    removed: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+    #: per choice index: spans of recovered call markup in the original ``content``
+    call_spans: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
 
     @property
     def changed(self) -> bool:
@@ -113,16 +117,22 @@ def _cut(text: str, spans: list[tuple[int, int]]) -> str:
     return "".join(out)
 
 
-def _tidy(text: str) -> str:
-    """Trim the prose left after cutting calls out; keeps the reply's line endings."""
-    newline = "\r\n" if "\r\n" in text else "\n"
-    lines = [line.rstrip() for line in text.strip().splitlines()]
-    tidy: list[str] = []
-    for line in lines:
-        if not line and tidy and not tidy[-1]:
-            continue
-        tidy.append(line)
-    return newline.join(tidy)
+def _reasoning_span(content: str, region: tuple[int, int, int, int]) -> tuple[int, int]:
+    """The leading reasoning block plus the line breaks right after it."""
+    start, end, _, _ = region
+    while end < len(content) and content[end] in "\r\n":
+        end += 1
+    return start, end
+
+
+def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def _finalise_args(call: Call, tools: ToolIndex, notes: list[str]) -> tuple[dict[str, Any], list[str]]:
@@ -147,6 +157,10 @@ class _ChoiceResult:
         self.formats: list[str] = []
         self.calls = 0
         self.empty = False
+        #: spans deleted from the original content (the only edits made)
+        self.removed: list[tuple[int, int]] = []
+        #: spans of the recovered call markup in the original content
+        self.call_spans: list[tuple[int, int]] = []
 
 
 def _native_args(raw: Any, i: int, notes: list[str]) -> tuple[Any, bool, bool]:
@@ -284,7 +298,8 @@ def _repair_choice(
         if content and opts.strip_think:
             regions = find_think_regions(content, opts.reasoning)
             if regions:
-                message["content"] = _tidy(_cut(content, [(a, b) for a, b, _, _ in regions])) or None
+                res.removed = [_reasoning_span(content, regions[0])]
+                message["content"] = _cut(content, res.removed) or None
                 if res.status == "unchanged":
                     res.status = "think-stripped"
         return res
@@ -340,20 +355,24 @@ def _repair_choice(
             res.status = "unparsed"
             res.formats = ex.formats
             return res
-        spans = [(c.start, c.end) for c in ex.calls] + ex.extra_spans
+        # Minimal edit: the only change is deleting exact spans of the
+        # original text (call markup with its joining whitespace and adjacent
+        # end-of-turn tokens, and the leading reasoning block).
+        res.call_spans = [(c.start, c.end) for c in ex.calls if c.end > c.start]
+        spans: list[tuple[int, int]] = []
         if reasoning_field:
-            remaining = _cut(message[reasoning_field], spans)
-            for clean in ex.cleanups:
-                remaining = clean(remaining)
-            message[reasoning_field] = _tidy(remaining) or None
-            spans = []
-        if opts.strip_think and content:
-            spans += [(a, b) for a, b, _, _ in regions]
-        new_content = _cut(content, spans) if content else ""
-        for clean in ex.cleanups:
-            new_content = clean(new_content)
-        # End-of-turn tokens that leaked next to the calls (<|im_end|>, <|eom_id|>...)
-        message["content"] = _tidy(strip_end_tokens(new_content)) or None
+            field = message[reasoning_field]
+            message[reasoning_field] = _cut(field, [removal_span(field, ex)]) or None
+            res.call_spans = []
+        elif in_reasoning:
+            if not opts.strip_think:
+                spans.append(removal_span(content, ex, limit=regions[-1][3]))
+        else:
+            spans.append(removal_span(content, ex))
+        if opts.strip_think and content and regions:
+            spans.append(_reasoning_span(content, regions[0]))
+        res.removed = _merge(spans)
+        message["content"] = (_cut(content, res.removed) if content else "") or None
         if api_style == "functions":
             message["function_call"] = tool_calls[0]["function"]
             choice["finish_reason"] = "function_call"
@@ -366,8 +385,8 @@ def _repair_choice(
         return res
 
     if content and opts.strip_think and regions:
-        new_content = _tidy(_cut(content, [(a, b) for a, b, _, _ in regions]))
-        message["content"] = new_content or None
+        res.removed = [_reasoning_span(content, regions[0])]
+        message["content"] = _cut(content, res.removed) or None
         if res.status == "unchanged":
             res.status = "think-stripped"
     final = message.get("content")
@@ -396,7 +415,12 @@ def repair_response(request: Any, response: Any, opts: Options | None = None) ->
         return Outcome(response=response, status="skipped")
     notes: list[str] = []
     allow_whole = not _wants_json_output(request)
-    results = [_repair_choice(c, tools, api_style, opts, notes, allow_whole) for c in choices if isinstance(c, dict)]
+    indexed = [
+        (i, _repair_choice(c, tools, api_style, opts, notes, allow_whole))
+        for i, c in enumerate(choices)
+        if isinstance(c, dict)
+    ]
+    results = [r for _, r in indexed]
     if not results:
         return Outcome(response=response, status="unchanged", empty=True)
     status = min((r.status for r in results), key=_PRIORITY.index)
@@ -413,4 +437,7 @@ def repair_response(request: Any, response: Any, opts: Options | None = None) ->
         notes=notes,
         empty=all(r.empty for r in results),
     )
+    if outcome.response is new:
+        outcome.removed = {i: r.removed for i, r in indexed if r.removed}
+        outcome.call_spans = {i: r.call_spans for i, r in indexed if r.call_spans}
     return outcome
