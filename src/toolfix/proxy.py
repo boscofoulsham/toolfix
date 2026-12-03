@@ -20,20 +20,24 @@ import asyncio
 import contextlib
 import http.cookiejar
 import json
+import os
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass, field
-from typing import Any, TextIO
+from typing import Any, TextIO, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
 
 from . import __version__
-from .repair import Options, Outcome, is_tool_request, repair_response
-from .sse import assemble_stream, completion_to_chunks, encode_events
+from .repair import Options, Outcome, is_tool_request
+from .sse import encode_events
+from .worker import Offload, ReplyJob, dump_json
 
 __all__ = ["ProxyConfig", "Stats", "ToolfixApp", "upstream_url"]
+
+T = TypeVar("T")
 
 # Headers that describe a single hop and must not be forwarded.
 _HOP_BY_HOP = {
@@ -62,6 +66,10 @@ class ProxyConfig:
     #: is being buffered (0 disables them)
     keepalive: float = 10.0
     log_stream: TextIO | None = None
+    #: upstream replies of at least this many bytes are decoded, repaired and
+    #: re-encoded in a worker process, so they cannot hold up other requests
+    #: (see worker.py); smaller ones in a thread. Negative: never use processes.
+    offload_bytes: int = 256 * 1024
 
 
 @dataclass
@@ -80,6 +88,8 @@ class Stats:
     upstream_errors: int = 0
     streams_reemitted: int = 0
     client_disconnects: int = 0
+    #: replies decoded, repaired and encoded in a worker process (large ones)
+    offloaded: int = 0
     formats: dict[str, int] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -142,26 +152,6 @@ async def _wait_disconnect(receive: Any, ready: asyncio.Event | None = None) -> 
             return
 
 
-def _sum_usage(usages: list[Any]) -> dict[str, Any] | None:
-    total: dict[str, Any] = {}
-    for u in usages:
-        if not isinstance(u, dict):
-            continue
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            if isinstance(u.get(key), int):
-                total[key] = total.get(key, 0) + u[key]
-    return total or None
-
-
-def dump_json(obj: Any) -> bytes:
-    """Serialise JSON as UTF-8; lone surrogates (valid in JSON escapes, not in
-    UTF-8) fall back to ASCII escapes instead of failing."""
-    try:
-        return json.dumps(obj, ensure_ascii=False).encode()
-    except UnicodeEncodeError:
-        return json.dumps(obj).encode()
-
-
 def _error_body(status: int, message: str, kind: str) -> tuple[int, bytes]:
     body = {"error": {"message": message, "type": kind, "code": status}}
     return status, json.dumps(body).encode()
@@ -180,6 +170,7 @@ class ToolfixApp:
         self.options = Options(
             strip_think=config.strip_think, strict_schema=config.strict_schema, reasoning=config.reasoning
         )
+        self.offload = Offload(config.offload_bytes)
 
     # -- plumbing --------------------------------------------------------------
     def _log(self, line: str) -> None:
@@ -210,6 +201,7 @@ class ToolfixApp:
         return self._client
 
     async def aclose(self) -> None:
+        await self.offload.aclose()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -422,6 +414,7 @@ class ToolfixApp:
         attempts = 0
         usages: list[Any] = []
         outcome: Outcome | None = None
+        done = None
         while True:
             attempts += 1
             try:
@@ -446,9 +439,23 @@ class ToolfixApp:
                 )
                 return
             ctype = resp.headers.get("content-type", "")
-            try:
-                data = assemble_stream(resp.content) if "text/event-stream" in ctype else json.loads(resp.content)
-            except (ValueError, RecursionError):
+            # Decoding, repairing and encoding are CPU work: done off the
+            # event loop (a worker process for large replies), so one large
+            # reply does not stall other proxied requests.
+            job = ReplyJob(
+                request=request,
+                content=resp.content,
+                sse="text/event-stream" in ctype,
+                options=self.options,
+                wants_stream=wants_stream,
+                include_usage=include_usage,
+                attempt=attempts,
+                usages=list(usages),
+                retry_if_empty=attempts <= self.config.retries,
+                log_content=self.config.log_content,
+            )
+            done = await stream.wait(self.offload.run(job))
+            if not done.parsed:
                 await stream.finish_error(
                     resp.status_code,
                     resp.content,
@@ -456,28 +463,23 @@ class ToolfixApp:
                     log=f"{resp.status_code} POST {scope['path']} model={model} non-JSON upstream body passed through",
                 )
                 return
-            if isinstance(data, dict):
-                usages.append(data.get("usage"))
-            # Parsing is CPU work: run it off the event loop so one large reply
-            # does not stall other proxied requests.
-            outcome = await asyncio.to_thread(repair_response, request, data, self.options)
-            if self.config.log_content:
-                self._log_content(data, outcome)
-            if outcome.empty and attempts <= self.config.retries:
+            if done.worker_pid != os.getpid():
+                self.stats.offloaded += 1
+            usages.append(done.usage)
+            outcome = done.outcome
+            for line in done.log_lines:
+                self._log(line)
+            if done.retry:
                 self.stats.retries += 1
                 self._log(
                     f"POST {scope['path']} model={model} empty response, retrying ({attempts}/{self.config.retries})"
                 )
                 continue
             break
-        assert outcome is not None
+        assert outcome is not None and done is not None
         if outcome.empty:
             self.stats.empty_after_retries += 1
         self._count(outcome)
-        result = outcome.response
-        if attempts > 1 and isinstance(result, dict) and _sum_usage(usages):
-            # Report the compute of every attempt, not only the last one.
-            result = dict(result, usage=_sum_usage(usages))
         extra = [("x-toolfix", outcome.header() or "skipped")]
         if outcome.formats:
             extra.append(("x-toolfix-format", ",".join(outcome.formats)))
@@ -499,21 +501,16 @@ class ToolfixApp:
         )
         if wants_stream:
             self.stats.streams_reemitted += 1
-            if isinstance(result, dict) and isinstance(result.get("choices"), list):
-                body_out = encode_events(completion_to_chunks(result, include_usage))
-            else:
-                # Not a completion (for example {"error": ...} with status 200):
-                # send it as one event so the client's SDK can raise it.
-                body_out = encode_events([result])
+            body_out = done.body or b""
             hdrs = keep + [("content-type", "text/event-stream; charset=utf-8"), ("cache-control", "no-cache")]
             await stream.finish(resp.status_code, hdrs + extra, body_out, log=line)
         else:
-            if result is outcome.response and not outcome.changed and attempts == 1:
+            if done.body is None:
                 # Nothing to repair: the upstream body, byte for byte.
                 body_out = resp.content
                 ctype_out = resp.headers.get("content-type", "application/json")
             else:
-                body_out = dump_json(result)
+                body_out = done.body
                 ctype_out = "application/json"
             hdrs = keep + [("content-type", ctype_out), ("content-length", str(len(body_out)))]
             await self._send(send, resp.status_code, hdrs + extra, body_out, log=line)
@@ -540,23 +537,6 @@ class ToolfixApp:
             self.stats.unparsed += 1
         elif outcome.status == "think-stripped":
             self.stats.think_stripped += 1
-
-    def _log_content(self, original: Any, outcome: Outcome) -> None:
-        def contents(resp: Any) -> list[Any]:
-            if not isinstance(resp, dict):
-                return []
-            return [(c.get("message") or {}).get("content") for c in resp.get("choices") or [] if isinstance(c, dict)]
-
-        self._log(f"content before: {json.dumps(contents(original), ensure_ascii=False)}")
-        if outcome.changed:
-            after = outcome.response
-            calls = [
-                (c.get("message") or {}).get("tool_calls") for c in after.get("choices") or [] if isinstance(c, dict)
-            ]
-            self._log(f"content after: {json.dumps(contents(after), ensure_ascii=False)}")
-            self._log(f"tool_calls after: {json.dumps(calls, ensure_ascii=False)}")
-        for note in outcome.notes:
-            self._log(f"note: {note}")
 
     async def _forward_buffered_body(
         self, scope: dict[str, Any], body: bytes, send: Any, started: float, request: Any
@@ -593,7 +573,7 @@ class _SSEWriter:
         self.keepalive = keepalive
         self.started = False
 
-    async def wait(self, coro: Awaitable[httpx.Response]) -> httpx.Response:
+    async def wait(self, coro: Awaitable[T]) -> T:
         task = asyncio.ensure_future(coro)
         try:
             while True:

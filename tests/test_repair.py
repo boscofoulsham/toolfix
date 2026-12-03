@@ -223,7 +223,11 @@ def test_legacy_function_call():
 def test_finish_reason_length_refuses_truncated_json():
     text = '<tool_call>{"name": "read_file", "arguments": {"path": "a"}'
     assert repair_response(request(), response(text, finish_reason="length")).status == "unparsed"
-    assert repair_response(request(), response(text, finish_reason="stop")).status == "repaired"
+    # no </tool_call> and unbalanced: cut off, even with "stop" (review 4 H1)
+    assert repair_response(request(), response(text, finish_reason="stop")).status == "unparsed"
+    closed = text + "</tool_call>"
+    assert repair_response(request(), response(closed, finish_reason="stop")).status == "repaired"
+    assert repair_response(request(), response(closed, finish_reason="length")).status == "unparsed"
 
 
 def test_multiple_choices():

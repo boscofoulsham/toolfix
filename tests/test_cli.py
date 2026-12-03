@@ -106,7 +106,7 @@ def test_parse_unparsed_exit_code(tmp_path, capsys):
 
 def test_parse_finish_reason_length_refuses_truncation(tmp_path, capsys):
     tools = write(tmp_path, "tools.json", TOOLS)
-    raw = write(tmp_path, "raw.txt", '<tool_call>{"name": "read_file", "arguments": {"path": "a"}')
+    raw = write(tmp_path, "raw.txt", '<tool_call>{"name": "read_file", "arguments": {"path": "a"}</tool_call>')
     assert main(["parse", raw, "--tools", tools, "--finish-reason", "length"]) == 3
     assert main(["parse", raw, "--tools", tools]) == 0
     capsys.readouterr()

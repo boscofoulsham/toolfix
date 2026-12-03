@@ -130,9 +130,13 @@ def test_backticks_inside_call_arguments_do_not_hide_it():
 
 
 def test_hermes_truncated_with_finish_length_is_refused():
-    text = '<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}'
-    assert run(text)[1] == [("read_file", {"path": "a.py"})]
-    ex, calls = run(text, allow_truncated=False)
+    # A missing final brace is closed only when </tool_call> shows the call
+    # was finished (review 4 H1); a call that simply stops is never completed.
+    closed = '<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}</tool_call>'
+    assert run(closed)[1] == [("read_file", {"path": "a.py"})]
+    ex, calls = run(closed, allow_truncated=False)
+    assert calls == [] and ex.failures
+    ex, calls = run('<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}')
     assert calls == [] and ex.failures
 
 

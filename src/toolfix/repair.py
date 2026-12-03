@@ -32,6 +32,11 @@ __all__ = ["Options", "Outcome", "is_tool_request", "make_call_id", "repair_resp
 
 _ALNUM = string.ascii_letters + string.digits
 
+#: finish reasons that mean the reply was cut off before the model finished.
+#: ``length`` is the OpenAI value (max_tokens); ``max_tokens`` and
+#: ``content_filter`` are other servers' and moderation cut-offs.
+TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "content_filter"})
+
 
 def make_call_id(fmt: str = "") -> str:
     """Return a tool call id: ``call_<24 random chars>``.
@@ -163,12 +168,19 @@ class _ChoiceResult:
         self.call_spans: list[tuple[int, int]] = []
 
 
-def _native_args(raw: Any, i: int, notes: list[str]) -> tuple[Any, bool, bool]:
-    """Decode a native ``arguments`` value. Returns ``(args, changed, failed)``."""
+def _native_args(raw: Any, i: int, notes: list[str], truncated: bool = False) -> tuple[Any, bool, bool]:
+    """Decode a native ``arguments`` value. Returns ``(args, changed, failed)``.
+
+    ``truncated``: the reply was cut off (``finish_reason: length``), so
+    missing or broken arguments may be incomplete and are not repaired.
+    """
     if isinstance(raw, (dict, list)):
         notes.append(f"tool_calls[{i}]: arguments were an object, not a JSON string")
         return raw, True, False
     if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if truncated:
+            notes.append(f"tool_calls[{i}]: empty arguments in a cut-off reply; not replaced")
+            return None, False, True
         notes.append(f"tool_calls[{i}]: empty arguments replaced with {{}}")
         return {}, True, False
     if not isinstance(raw, str):
@@ -178,7 +190,7 @@ def _native_args(raw: Any, i: int, notes: list[str]) -> tuple[Any, bool, bool]:
         args: Any = json.loads(raw)
     except (ValueError, RecursionError):
         try:
-            args, fixed = loads(raw)
+            args, fixed = loads(raw, allow_truncated=not truncated)
         except JSONRepairError as exc:
             notes.append(f"tool_calls[{i}]: arguments are not valid JSON and could not be repaired ({exc})")
             return None, False, True
@@ -195,7 +207,9 @@ def _native_args(raw: Any, i: int, notes: list[str]) -> tuple[Any, bool, bool]:
     return args, changed, False
 
 
-def _repair_native(message: dict[str, Any], tools: ToolIndex, notes: list[str], res: _ChoiceResult) -> None:
+def _repair_native(
+    message: dict[str, Any], tools: ToolIndex, notes: list[str], res: _ChoiceResult, truncated: bool = False
+) -> None:
     """Normalise tool calls the server already parsed (object or invalid JSON arguments)."""
     calls = message["tool_calls"]
     any_changed = False
@@ -221,7 +235,7 @@ def _repair_native(message: dict[str, Any], tools: ToolIndex, notes: list[str], 
             fn["name"] = resolved
             changed = True
             notes.append(f"tool_calls[{i}]: name {name!r} -> {resolved!r}")
-        args, args_changed, failed = _native_args(fn.get("arguments"), i, notes)
+        args, args_changed, failed = _native_args(fn.get("arguments"), i, notes, truncated)
         any_failed = any_failed or failed
         if not failed and resolved and isinstance(args, dict):
             args, changes = coerce(copy.deepcopy(args), tools.schema(resolved))
@@ -245,6 +259,18 @@ def _repair_native(message: dict[str, Any], tools: ToolIndex, notes: list[str], 
 Region = tuple[int, int, int, int]
 
 
+def _shifted(ex: Extraction, offset: int) -> Extraction:
+    """``ex`` with every position moved by ``offset`` (it was found in a slice)."""
+    if offset:
+        for c in ex.calls:
+            c.start += offset
+            c.end += offset
+        for f in ex.failures:
+            f.start += offset
+        ex.extra_spans = [(a + offset, b + offset) for a, b in ex.extra_spans]
+    return ex
+
+
 def _search(content: str, ctx: Context, mode: str) -> tuple[Extraction, bool, list[Region]]:
     """Find calls, then decide what (if anything) is leading reasoning.
 
@@ -260,16 +286,21 @@ def _search(content: str, ctx: Context, mode: str) -> tuple[Extraction, bool, li
         starts = [c.start for c in raw.calls] + [f.start for f in raw.failures]
         if not any(a <= pos < b for pos in starts for a, b, _, _ in regions):
             return raw, False, regions
-    masked = mask(content, [(a, b) for a, b, _, _ in regions])
-    ex = extract(masked, ctx)
-    if ex or not regions or masked.strip():
+    if not regions:
+        return raw, False, regions
+    # The reply after the leading reasoning block is parsed as a reply of its
+    # own, so a call that starts right after </think> (or <channel|>, or
+    # [/THINK]) on the same line starts that reply cleanly. This is Google's
+    # documented Gemma 4 thinking + tool call output (L1, review 4).
+    _, r_end, inner_start, inner_end = regions[0]
+    visible = content[r_end:]
+    ex = _shifted(extract(visible, ctx), r_end)
+    if ex or visible.strip():
         return ex, False, regions
     # Nothing visible besides reasoning: a model sometimes emits its call
     # inside <think> and stops (vllm-project/vllm#39056). Only explicit tagged
     # formats are trusted there; bare JSON in reasoning is usually an example.
-    _, _, inner_start, inner_end = regions[-1]
-    outside = [(0, inner_start), (inner_end, len(content))]
-    ex = extract_tagged(mask(content, outside), ctx)
+    ex = _shifted(extract_tagged(content[inner_start:inner_end], ctx), inner_start)
     return ex, bool(ex), regions
 
 
@@ -287,11 +318,12 @@ def _repair_choice(
         return res
     content = _content_text(message)
     finish = choice.get("finish_reason")
-    ctx = Context(tools, allow_truncated=finish != "length", allow_whole=allow_whole)
+    truncated = isinstance(finish, str) and finish in TRUNCATED_FINISH_REASONS
+    ctx = Context(tools, allow_truncated=not truncated, allow_whole=allow_whole)
 
     native = message.get("tool_calls")
     if isinstance(native, list) and native:
-        _repair_native(message, tools, notes, res)
+        _repair_native(message, tools, notes, res, truncated)
         if res.status != "unparsed" and finish in (None, "stop"):
             choice["finish_reason"] = "tool_calls"
             res.status = "normalised"
@@ -334,6 +366,14 @@ def _repair_choice(
             notes.append(f"{f.fmt}: {f.reason}")
         res.status = "unparsed"
         res.formats = sorted({f.fmt for f in ex.failures})
+    elif ex.calls and truncated:
+        # The reply was cut off (H1, review 4): the call may be an example at
+        # the end of cut-off reasoning, or its arguments may be incomplete.
+        # Never turn it into a call; keep finish_reason so the agent sees the
+        # truncation.
+        notes.append(f"reply was cut off (finish_reason: {finish}); tool call markup left as text")
+        res.status = "unparsed"
+        res.formats = ex.formats
     elif ex.calls:
         problems: list[str] = []
         tool_calls = []

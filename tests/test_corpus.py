@@ -1,11 +1,12 @@
 """Labelled corpora: no false conversions, no edits beyond reported spans,
 exact arguments, and README numbers that are computed here, not typed.
 
-Four corpora of invented replies are normalised into one case list:
+Five corpora of invented replies are normalised into one case list:
 
 * ``corpus.py`` (mine), ``corpus_round2.py`` (mine, round 2);
-* ``corpus_reviewer.py`` (round-2 reviewer) and ``corpus_reviewer3.py``
-  (round-3 reviewer), both copied as the reviewers wrote them.
+* ``corpus_reviewer.py`` (round-2 reviewer), ``corpus_reviewer3.py``
+  (round-3 reviewer) and ``corpus_reviewer4.py`` (round-4 reviewer), all
+  copied as the reviewers wrote them.
 """
 
 from __future__ import annotations
@@ -21,9 +22,11 @@ import pytest
 import corpus
 import corpus_reviewer
 import corpus_reviewer3
+import corpus_reviewer4
 import corpus_round2
-from toolfix.formats import _END_TOKENS
-from toolfix.repair import Options, repair_response
+from toolfix.formats import _END_TOKENS, TAGGED, WHOLE, Context, find_think_regions
+from toolfix.repair import Options, _reasoning_span, repair_response
+from toolfix.schema import ToolIndex, tools_from_request
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_TOOLS = json.loads((ROOT / "examples" / "tools.json").read_text())
@@ -44,6 +47,8 @@ class Case:
     finish: str = "stop"
     extra: dict[str, Any] | None = None
     limit_status: str = ""
+    #: Options fields for this case (e.g. ``{"reasoning": "lone-close"}``)
+    opts: dict[str, Any] | None = None
 
 
 #: Cases where toolfix now deliberately answers ``unparsed``: the Qwen3-Coder
@@ -51,6 +56,15 @@ class Case:
 #: parameter boundaries split; toolfix refuses rather than risk a redirected
 #: or truncated write (review 3 N6). README Limits documents this.
 DELIBERATELY_UNPARSED = {("reviewer2", "T15"), ("reviewer2", "T16"), ("reviewer3", "X15")}
+
+#: Round 4 (review 4 L2): Magistral's leading ``[THINK]...[/THINK]`` is now
+#: reasoning, stripped like ``<think>``. The reviewer wrote these two expecting
+#: the block to stay (they noted "unchanged is fine"); with stripping on, the
+#: expected content loses exactly the leading block.
+REASONING_NOW_STRIPPED = {
+    ("reviewer4", "O31"): "The cache key ignores the locale, so French users get English prices.",
+    ("reviewer4", "G31"): "",
+}
 
 
 def _think_stripped(content: str) -> str:
@@ -100,6 +114,24 @@ def load_cases() -> list[Case]:
             cases.append(Case("reviewer3", cid, "limit", c["content"], limit_status=status, **common))
         elif cat == "unp":
             cases.append(Case("reviewer3", cid, "unparsed", c["content"], **common))
+    r4 = corpus_reviewer4
+    for c in r4.CASES:
+        cid, kind = c["id"], c["kind"]
+        after = c["after"]
+        after = SAME if after == r4.SAME else "" if after == r4.NULL else after
+        after = REASONING_NOW_STRIPPED.get(("reviewer4", cid), after)
+        common = {"tools": r4.TOOLS, "finish": c["finish"], "extra": c["extra"] or None, "opts": c["opts"] or None}
+        if kind == "text":
+            cases.append(Case("reviewer4", cid, "text", c["content"], after=after, **common))
+        elif kind == "call":
+            calls = [(n, a) for n, a in c["calls"]]
+            rest = None if after is SAME else after
+            cases.append(Case("reviewer4", cid, "call", c["content"], calls=calls, after=rest, **common))
+        elif kind == "unparsed":
+            cases.append(Case("reviewer4", cid, "unparsed", c["content"], **common))
+        elif kind == "limit":
+            status = {"L01": "repaired", "L02": "repaired", "L03": "repaired", "L04": "repaired", "L05": "unchanged"}
+            cases.append(Case("reviewer4", cid, "limit", c["content"], limit_status=status[cid], **common))
     return cases
 
 
@@ -111,7 +143,9 @@ def run_case(case: Case, opts: Options | None = None):
     message = {"role": "assistant", "content": case.content, **(case.extra or {})}
     resp = {"object": "chat.completion", "choices": [{"index": 0, "message": message, "finish_reason": case.finish}]}
     request = {"model": "m", "messages": [{"role": "user", "content": "go"}], "tools": case.tools}
-    out = repair_response(request, resp, opts or Options())
+    if opts is None:
+        opts = Options(**(case.opts or {}))
+    out = repair_response(request, resp, opts)
     msg = out.response["choices"][0]["message"]
     got = [(t["function"]["name"], json.loads(t["function"]["arguments"])) for t in msg.get("tool_calls") or []]
     return out, msg, got
@@ -170,12 +204,6 @@ _ALLOWED_IN_CALL_REGION = re.compile(
     + _END_TOKENS.pattern
     + r"|<[｜|]tool[▁_]calls[▁_](?:begin|end)[｜|]>|<[｜|]end[▁_]of[▁_]sentence[｜|]>)*"
 )
-_REASONING_OPENERS = (
-    "<think>",
-    "<|channel>thought",
-    "<|channel|>analysis<|message|>",
-    "<|start|>assistant<|channel|>analysis",
-)
 
 
 def _string_values(value: Any):
@@ -199,6 +227,8 @@ def _appears(value: str, source: str) -> bool:
         repr(value)[1:-1],
         value.replace("\\", "\\\\").replace("'", "\\'"),
         value.replace("\r\n", "\n"),
+        # JSON string with raw control characters (repaired) but escaped quotes
+        value.replace("\\", "\\\\").replace('"', '\\"'),
         # JSON with unknown escapes kept literally (\d in a regex): toolfix keeps
         # the backslash, so the value's backslashes appear unescaped
         json.dumps(value, ensure_ascii=False)[1:-1].replace("\\\\", "\\"),
@@ -208,17 +238,22 @@ def _appears(value: str, source: str) -> bool:
 
 @pytest.mark.parametrize("case", CASES, ids=IDS)
 def test_only_reported_spans_are_removed(case):
-    for opts in (Options(), Options(strip_think=False)):
+    base = case.opts or {}
+    for opts in (Options(**base), Options(**{**base, "strip_think": False})):
         out, msg, got = run_case(case, opts)
         after = msg.get("content") or ""
         removed = out.removed.get(0, [])
         assert after == cut(case.content, removed), "content changed outside the reported spans"
         call_spans = out.call_spans.get(0, [])
+        reasoning = []
+        if opts.strip_think:
+            regions = find_think_regions(case.content, opts.reasoning)
+            reasoning = [_reasoning_span(case.content, regions[0])] if regions else []
         for a, b in removed:
             piece = case.content[a:b]
-            if a == 0 and piece.lstrip().startswith(_REASONING_OPENERS):
-                continue  # the leading reasoning block (and its trailing line breaks)
-            inside = [(x - a, y - a) for x, y in call_spans if a <= x and y <= b]
+            # the leading reasoning block, then the call markup, are cut out of
+            # the removed span; only whitespace and end tokens may remain
+            inside = [(max(x, a) - a, min(y, b) - a) for x, y in reasoning + call_spans if x < b and y > a]
             rest = cut(piece, inside)
             assert _ALLOWED_IN_CALL_REGION.fullmatch(rest), f"removed text that is not call markup: {rest!r}"
         source = case.content + "".join((case.extra or {}).values())
@@ -261,7 +296,8 @@ def corpus_table() -> str:
     prose = sum(1 for c in CASES if c.kind == "call" and c.after is not None)
     lines = [
         f"{len(CASES)} labelled replies: {counts['mine']} + {counts['round2']} of mine, "
-        f"{counts['reviewer2']} from the round-2 reviewer and {counts['reviewer3']} from the round-3 reviewer.",
+        f"{counts['reviewer2']} from the round-2 reviewer, {counts['reviewer3']} from the round-3 reviewer "
+        f"and {counts['reviewer4']} from the round-4 reviewer.",
         "",
         "| Set | Replies | Result |",
         "| --- | --- | --- |",
@@ -287,3 +323,45 @@ def test_readme_corpus_numbers_are_current():
 
 if __name__ == "__main__":  # print the table for the README
     print(corpus_table())
+
+
+# -- cut-off replies (review 4 H1) ---------------------------------------------
+
+
+def _cut_points(n: int) -> list[int]:
+    if n <= 400:
+        return list(range(1, n))
+    step = n // 300 + 1
+    return sorted(set(range(1, n, step)) | set(range(max(1, n - 60), n)))
+
+
+def _complete_calls(case: Case) -> set[str]:
+    """Every call whose markup is complete somewhere in the full reply,
+    examples included (each extractor on its own, before position rules)."""
+    ctx = Context(ToolIndex(tools_from_request({"tools": case.tools})[0]))
+    found = set()
+    for fn in TAGGED + WHOLE:
+        for c in fn(case.content, ctx).calls:
+            found.add(json.dumps([c.name, c.arguments], sort_keys=True))
+    return found
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c.kind == "call"], ids=lambda c: f"{c.source}-{c.cid}")
+def test_a_cut_off_genuine_call_never_invents_or_damages_arguments(case):
+    """Cut every genuine call short. With ``length`` nothing is ever converted.
+    With ``stop`` every call produced must be one whose markup is complete in
+    the full reply, with exactly the same arguments: a cut never yields a
+    call with missing, shortened or invented arguments. (A cut that ends the
+    reply right after an example call converts that example, unchanged: the
+    documented "example that ends the reply" limit.)"""
+    allowed = {json.dumps([n, a], sort_keys=True) for n, a in case.calls} | _complete_calls(case)
+    for cut_at in _cut_points(len(case.content)):
+        part = Case(case.source, case.cid, "call", case.content[:cut_at], case.tools, extra=case.extra, opts=case.opts)
+        for finish in ("length", "stop"):
+            part.finish = finish
+            _, _, got = run_case(part)
+            if finish == "length":
+                assert got == [], (cut_at, got)
+            for name, args in got:
+                key = json.dumps([name, args], sort_keys=True)
+                assert key in allowed, (cut_at, finish, case.content[:cut_at][-80:], name, args)

@@ -325,6 +325,10 @@ class _Handler(BaseHTTPRequestHandler):
             msg = {"role": "assistant", "content": "Caf\u00e9 is spelled with an accent."}
             self._send(200, json.dumps(completion(model, msg), separators=(",", ":")).encode())
             return
+        if model.startswith("big-write-"):
+            # a Hermes write_file whose content is N megabytes (review 4 M1)
+            self._send(200, big_write_body(int(model.removeprefix("big-write-"))))
+            return
         if model == "empty-then-call":
             msg = {"role": "assistant", "content": ""} if count == 1 else SCENARIOS["hermes"]["message"]
             self._json(200, completion(model, msg))
@@ -369,6 +373,20 @@ class _Handler(BaseHTTPRequestHandler):
         chunks.append(dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]))
         body = b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks) + b"data: [DONE]\n\n"
         self._send(200, body, ctype="text/event-stream")
+
+
+_BIG: dict[int, bytes] = {}
+
+
+def big_write_body(megabytes: int) -> bytes:
+    """A reply with one Hermes write_file call of ``megabytes`` MB (built once)."""
+    if megabytes not in _BIG:
+        line = "    total += item.price * item.quantity  # invented line\n"
+        content = (line * (megabytes * 1_000_000 // len(line) + 1))[: megabytes * 1_000_000]
+        call = json.dumps({"name": "write_file", "arguments": {"path": "big.py", "content": content}})
+        msg = {"role": "assistant", "content": f"<tool_call>\n{call}\n</tool_call>"}
+        _BIG[megabytes] = json.dumps(completion(f"big-write-{megabytes}", msg)).encode()
+    return _BIG[megabytes]
 
 
 def start(port_range: range = range(47250, 47300)) -> FakeUpstream:

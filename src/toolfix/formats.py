@@ -91,7 +91,11 @@ class Context:
     tools: ToolIndex
     #: allow closing a JSON value whose final brackets are missing. Disabled
     #: when the upstream stopped because of max_tokens (``finish_reason:
-    #: length``), where missing text may be more than a bracket.
+    #: length``), where missing text may be more than a bracket. Even when
+    #: allowed, a bracket is only closed inside a call whose format's own
+    #: closing marker is present (``</tool_call>``, ``<tool_call|>``,
+    #: ``<｜tool▁call▁end｜>``, a closing fence): a call that simply stops
+    #: is never completed.
     allow_truncated: bool = True
     #: allow the whole-reply formats (bare JSON, a lone fenced JSON block,
     #: pythonic lists). Off when the request asked for JSON output
@@ -120,8 +124,13 @@ class _Bad(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _parse_args(value: Any, ctx: Context, repairs: list[str]) -> dict[str, Any]:
-    """Turn an emitted ``arguments`` value into a dict, or raise ``_Bad``."""
+def _parse_args(value: Any, ctx: Context, repairs: list[str], *, allow_truncated: bool | None = None) -> dict[str, Any]:
+    """Turn an emitted ``arguments`` value into a dict, or raise ``_Bad``.
+
+    ``None`` or an empty string gives ``{}``; callers only pass those when the
+    format closed the call (``{"name": "f"}``, ``NAME<｜tool▁sep｜><｜tool▁call▁end｜>``),
+    so an empty argument list is what the model wrote, never a guess.
+    """
     if value is None:
         return {}
     if isinstance(value, str):
@@ -129,7 +138,9 @@ def _parse_args(value: Any, ctx: Context, repairs: list[str]) -> dict[str, Any]:
         if not text:
             return {}
         try:
-            parsed, fixed = loads(text, allow_truncated=ctx.allow_truncated)
+            parsed, fixed = loads(
+                text, allow_truncated=ctx.allow_truncated if allow_truncated is None else allow_truncated
+            )
         except JSONRepairError as exc:
             raise _Bad(f"arguments are not valid JSON ({exc})") from None
         repairs.extend(fixed)
@@ -200,7 +211,7 @@ def _looks_like_call(obj: Any) -> bool:
 # code regions (fences and inline code) and think regions
 # ---------------------------------------------------------------------------
 
-_FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)[^\n]*$", re.MULTILINE)
+_FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)([^\n]*)$", re.MULTILINE)
 
 
 @dataclass
@@ -210,10 +221,17 @@ class Fence:
     inner_start: int
     inner_end: int
     lang: str
+    #: anything in the info string after the language (``title=x.json``)
+    info_rest: str = ""
+    #: False when the reply ended before the closing fence line
+    closed: bool = True
 
 
-def find_fences(text: str, skip: list[tuple[int, int]] | None = None) -> list[Fence]:
-    """Return fenced code blocks. Fence lines inside ``skip`` spans are ignored."""
+def find_fences(text: str, skip: list[tuple[int, int]] | None = None, limit: int | None = None) -> list[Fence]:
+    """Return fenced code blocks. Fence lines inside ``skip`` spans are ignored.
+
+    With ``limit``, stop once that many blocks have been found.
+    """
     skip = sorted(skip or [])
     skip_starts = [a for a, _ in skip]
     fences: list[Fence] = []
@@ -229,11 +247,32 @@ def find_fences(text: str, skip: list[tuple[int, int]] | None = None) -> list[Fe
             closing = m.group(1)
             if closing[0] == marker[0] and len(closing) >= len(marker) and not m.group(2):
                 inner_start = min(open_m.end() + 1, len(text))
-                fences.append(Fence(open_m.start(), m.end(), inner_start, m.start(), open_m.group(2).lower()))
+                fences.append(
+                    Fence(
+                        open_m.start(),
+                        m.end(),
+                        inner_start,
+                        m.start(),
+                        open_m.group(2).lower(),
+                        open_m.group(3).strip(),
+                    )
+                )
                 open_m = None
+                if limit is not None and len(fences) >= limit:
+                    return fences
     if open_m is not None:
         inner_start = min(open_m.end() + 1, len(text))
-        fences.append(Fence(open_m.start(), len(text), inner_start, len(text), open_m.group(2).lower()))
+        fences.append(
+            Fence(
+                open_m.start(),
+                len(text),
+                inner_start,
+                len(text),
+                open_m.group(2).lower(),
+                open_m.group(3).strip(),
+                closed=False,
+            )
+        )
     return fences
 
 
@@ -344,15 +383,38 @@ def _reasoning_close(text: str, inner: int) -> int:
     written inside a code span in the reasoning (`` `</think>` ``, the model
     talking about the tag) does not count.
     """
-    pos = text.find("</think>", inner)
+    return _close_outside_code(text, inner, "</think>")
+
+
+def _close_outside_code(text: str, inner: int, tag: str) -> int:
+    """First ``tag`` at or after ``inner`` that is not inside a code span on its line.
+
+    Linear: each line's code spans are computed once, however many
+    candidates the line holds.
+    """
+    pos = text.find(tag, inner)
+    cached_line = -1
+    spans: list[tuple[int, int]] = []
+    span_starts: list[int] = []
+    prev = inner
+    line_start = inner
     while pos != -1:
-        line_start = max(text.rfind("\n", inner, pos) + 1, inner)
-        line_end = text.find("\n", pos)
-        line_end = len(text) if line_end == -1 else line_end
+        # only scan the text since the previous candidate for a line break
+        nl = text.rfind("\n", prev, pos)
+        if nl != -1:
+            line_start = nl + 1
+        prev = pos
+        if line_start != cached_line:
+            line_end = text.find("\n", pos)
+            line_end = len(text) if line_end == -1 else line_end
+            spans = inline_code_spans(text[line_start:line_end])
+            span_starts = [a for a, _ in spans]
+            cached_line = line_start
         rel = pos - line_start
-        if not any(a < rel < b for a, b in inline_code_spans(text[line_start:line_end])):
+        k = bisect.bisect_left(span_starts, rel) - 1
+        if not (k >= 0 and spans[k][0] < rel < spans[k][1]):
             return pos
-        pos = text.find("</think>", pos + 1)
+        pos = text.find(tag, pos + 1)
     return -1
 
 
@@ -366,6 +428,7 @@ def find_think_regions(text: str, mode: str = "leading") -> list[tuple[int, int,
     * an unclosed leading ``<think>`` (the whole reply is reasoning);
     * Gemma 4's leading ``<|channel>thought ... <channel|>`` block
       (https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4);
+    * Magistral's leading ``[THINK]...[/THINK]`` (mistral-common special tokens);
     * only with ``mode="lone-close"``: a ``</think>`` with no opening tag,
       when nothing before it looks like code, JSON or tool-call markup.
 
@@ -389,12 +452,21 @@ def find_think_regions(text: str, mode: str = "leading") -> list[tuple[int, int,
             if close == -1:
                 return [(lead, len(text), inner, len(text))]
             return [(lead, close + len("<|end|>"), inner, close)]
-    if text.startswith("<|channel>thought", lead):
-        inner = lead + len("<|channel>thought")
-        close = text.find("<channel|>", inner)
-        if close == -1:
-            return [(lead, len(text), inner, len(text))]
-        return [(lead, close + len("<channel|>"), inner, close)]
+    for opener, closer in (
+        ("<|channel>thought", "<channel|>"),
+        # Magistral: mistral-common's SpecialTokens.begin_think / end_think,
+        # written before the answer and any [TOOL_CALLS] by
+        # InstructTokenizerV13.encode_think and V7's encode_assistant_message
+        # (https://github.com/mistralai/mistral-common/blob/main/src/mistral_common/tokens/tokenizers/base.py
+        # https://github.com/mistralai/mistral-common/blob/main/src/mistral_common/tokens/tokenizers/instruct.py)
+        ("[THINK]", "[/THINK]"),
+    ):
+        if text.startswith(opener, lead):
+            inner = lead + len(opener)
+            close = text.find(closer, inner)
+            if close == -1:
+                return [(lead, len(text), inner, len(text))]
+            return [(lead, close + len(closer), inner, close)]
     if mode == "lone-close":
         close = text.find("</think>")
         if close != -1 and "<think>" not in text[:close] and not _NOT_REASONING.search(text[:close]):
@@ -442,12 +514,21 @@ _DS_SEP = re.compile(_ds("tool sep"))
 _DS_CALLS_BEGIN = re.compile(_ds("tool calls begin"))
 _DS_CALLS_END = re.compile(_ds("tool calls end"))
 _DS_LEFTOVER = re.compile(_ds("tool calls begin") + "|" + _ds("tool calls end") + "|" + _ds("end of sentence"))
-_FENCED_BODY = re.compile(r"^\s*```[a-zA-Z_]*\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+_FENCE_LANG = re.compile(r"[a-zA-Z_]*")
 
 
 def _unfence(body: str) -> str:
-    m = _FENCED_BODY.match(body)
-    return m.group(1) if m else body
+    """Strip a ```` ```lang ... ``` ```` wrapper around the whole of ``body``.
+
+    A linear scan rather than a regex: a lazy ``(.*?)\\s*```$`` pattern
+    backtracks quadratically over long whitespace runs.
+    """
+    s = body.strip()
+    if len(s) < 6 or not s.startswith("```") or not s.endswith("```"):
+        return body
+    m = _FENCE_LANG.match(s, 3)
+    end = m.end() if m else 3
+    return s[end:-3].strip()
 
 
 def extract_deepseek(text: str, ctx: Context) -> Extraction:
@@ -460,10 +541,12 @@ def extract_deepseek(text: str, ctx: Context) -> Extraction:
         end_m = _DS_CALL_END.search(text, m.end(), limit)
         if end_m:
             body, end = text[m.end() : end_m.start()], end_m.end()
+            closed = True
         else:
             calls_end = _DS_CALLS_END.search(text, m.end(), limit)
             stop = calls_end.start() if calls_end else limit
             body, end = text[m.end() : stop], stop
+            closed = calls_end is not None
         repairs: list[str] = []
         try:
             sep = _DS_SEP.search(body)
@@ -477,7 +560,12 @@ def extract_deepseek(text: str, ctx: Context) -> Extraction:
             else:
                 name, args_text = left, _unfence(right)
             resolved = _resolve(name, ctx)
-            args = _parse_args(args_text, ctx, repairs)
+            if not closed and not args_text.strip():
+                # Cut off after the separator or the name: the arguments never
+                # arrived, so there is nothing to recover (never invent {}).
+                raise _Bad("tool call was cut off (no arguments and no <｜tool▁call▁end｜>)")
+            # Without the end token only complete, balanced JSON is accepted.
+            args = _parse_args(args_text, ctx, repairs, allow_truncated=closed and ctx.allow_truncated)
             repairs = [r for r in repairs if r != "arguments were a JSON string"]
             out.calls.append(Call("deepseek", resolved, args, m.start(), end, repairs))
         except _Bad as exc:
@@ -532,7 +620,10 @@ def extract_harmony(text: str, ctx: Context) -> Extraction:
         try:
             resolved = _resolve(name, ctx)
             try:
-                value, end, fixed = parse_prefix(text, msg + len("<|message|>"), allow_truncated=ctx.allow_truncated)
+                # The JSON is read from the raw text, so a missing bracket can
+                # only be at the very end of the reply, with no <|call|> after
+                # it: never closed (H1, review 4).
+                value, end, fixed = parse_prefix(text, msg + len("<|message|>"), allow_truncated=False)
             except JSONRepairError as exc:
                 raise _Bad(f"arguments are not valid JSON ({exc})") from None
             repairs.extend(fixed)
@@ -586,6 +677,7 @@ def extract_gemma(text: str, ctx: Context) -> Extraction:
         end_m = _GEMMA_END.search(text, m.end(), limit)
         body_end = end_m.start() if end_m else limit
         end = end_m.end() if end_m else limit
+        closed = end_m is not None
         repairs: list[str] = []
         try:
             head = _GEMMA_HEAD.match(text, m.end(), body_end)
@@ -596,10 +688,16 @@ def extract_gemma(text: str, ctx: Context) -> Extraction:
             if (body.count('<|"|>') % 2) or (body.count("<escape>") % 2):
                 raise _Bad("unbalanced string delimiter in Gemma tool call")
             if not body:
+                if not closed:
+                    # cut off after the name: the arguments never arrived
+                    raise _Bad("tool call was cut off (no arguments and no <tool_call|>)")
                 args: dict[str, Any] = {}
             else:
+                if not closed and not body.startswith("{"):
+                    raise _Bad("tool call was cut off (no <tool_call|>)")
                 try:
-                    value, fixed = loads(_gemma_to_json(body), allow_truncated=ctx.allow_truncated)
+                    # Without an end token only a complete, balanced body is accepted.
+                    value, fixed = loads(_gemma_to_json(body), allow_truncated=closed and ctx.allow_truncated)
                 except JSONRepairError as exc:
                     raise _Bad(f"arguments are not valid ({exc})") from None
                 repairs.extend(r for r in fixed if r != "unquoted key")
@@ -638,7 +736,8 @@ def extract_mistral(text: str, ctx: Context) -> Extraction:
                 j += 1
             if j < len(text) and text[j] == "[" and not text.startswith("[ARGS]", j):
                 try:
-                    value, end, fixed = parse_prefix(text, j, allow_truncated=ctx.allow_truncated)
+                    # no closing marker in this format: only balanced JSON counts
+                    value, end, fixed = parse_prefix(text, j, allow_truncated=False)
                 except JSONRepairError as exc:
                     raise _Bad(f"tool call list is not valid JSON ({exc})") from None
                 repairs.extend(fixed)
@@ -658,7 +757,7 @@ def extract_mistral(text: str, ctx: Context) -> Extraction:
                     raise _Bad("expected NAME[ARGS]{...} after [TOOL_CALLS]")
                 resolved = _resolve(head.group(1), ctx)
                 try:
-                    value, end, fixed = parse_prefix(text, head.end(), allow_truncated=ctx.allow_truncated)
+                    value, end, fixed = parse_prefix(text, head.end(), allow_truncated=False)
                 except JSONRepairError as exc:
                     raise _Bad(f"arguments are not valid JSON ({exc})") from None
                 repairs.extend(fixed)
@@ -705,11 +804,12 @@ def extract_mistral(text: str, ctx: Context) -> Extraction:
 
 _TC_OPEN = "<tool_call>"
 _TC_CLOSE = "</tool_call>"
-_FUNC_OPEN = re.compile(r"<function=([^>\n]+)>")
+# Names are bounded so that a long line of unterminated "<function=" text
+# cannot make each match scan to the end of the line (quadratic).
+_FUNC_OPEN = re.compile(r"<function=([^>\n]{1,256})>")
 _FUNC_END = re.compile(r"</function>(?=[ \t\r\n]*(?:</tool_call>|<function=|<tool_call>|<\|eom_id\|>|<\|eot_id\|>|$))")
-_PARAM_OPEN = re.compile(r"<parameter=([^>\n]+)>")
+_PARAM_OPEN = re.compile(r"<parameter=([^>\n]{1,256})>")
 _PARAM_CLOSE = "</parameter>"
-_NEXT_PARAM_LINE = re.compile(r"\n[ \t]*<parameter=")
 _WS = " \t\r\n"
 
 
@@ -757,7 +857,10 @@ def _xml_value(raw: str, prop: Any, repairs: list[str]) -> Any:
         return None
     for ty in types:
         if ty == "integer" and re.fullmatch(r"[+-]?\d+", s):
-            return int(s)
+            try:
+                return int(s)
+            except ValueError:  # past Python's digit limit: leave as text
+                continue
         if ty == "number":
             try:
                 f = float(s)
@@ -783,16 +886,24 @@ def _xml_value(raw: str, prop: Any, repairs: list[str]) -> Any:
     return raw  # leave as text; schema validation reports the mismatch
 
 
-def _xml_params(text: str, start: int, stop: int, schema: dict[str, Any], repairs: list[str]) -> dict[str, Any]:
+def _xml_params(
+    text: str, start: int, stop: int, schema: dict[str, Any], repairs: list[str], function_closed: bool = True
+) -> dict[str, Any]:
     """Parse ``<parameter=K>V</parameter>`` pairs in ``text[start:stop]``.
 
-    Boundaries follow vLLM's qwen3coder parser exactly: a value ends at the
-    first ``</parameter>``, or where the next ``<parameter=`` begins, or at the
-    end of the function. Where vLLM would quietly let a later parameter
-    override an earlier one (a value that itself contains ``</parameter>`` or
-    ``<parameter=`` text), this refuses instead: a repeated name, an undeclared
-    name, or stray text between parameters makes the call unparsed, so a
-    write is never redirected or truncated.
+    A value ends at the first ``</parameter>``. Where vLLM would also end it
+    at the next ``<parameter=`` (and quietly let a later parameter override an
+    earlier one), this refuses instead:
+
+    * ``<parameter=`` text before the value's ``</parameter>`` (a value that
+      mentions the format) makes the call unparsed, whatever the schema says,
+      so no argument name is ever taken from inside a value;
+    * a repeated name, an undeclared name (closed schema) or stray text
+      between parameters makes the call unparsed, so a write is never
+      redirected or truncated;
+    * a last value without ``</parameter>`` is only accepted when
+      ``</function></tool_call>`` closes the call (``function_closed``);
+      otherwise the call may have been cut off inside the value.
     """
     props = schema.get("properties")
     props = props if isinstance(props, dict) else {}
@@ -810,12 +921,17 @@ def _xml_params(text: str, start: int, stop: int, schema: dict[str, Any], repair
             raise _Bad(f"parameter {key!r} is not in the tool's schema")
         value_start = m.end()
         close = text.find(_PARAM_CLOSE, value_start, stop)
-        nxt = text.find("<parameter=", value_start, stop)
-        if close != -1 and (nxt == -1 or close < nxt):
+        nxt = text.find("<parameter=", value_start, stop if close == -1 else close)
+        if nxt != -1:
+            raise _Bad(
+                f"value of {key!r} contains <parameter= text (or lacks </parameter>): not split, left unrepaired"
+            )
+        if close != -1:
             value_end, i = close, _skip_ws(text, close + len(_PARAM_CLOSE), stop)
         else:
-            value_end = nxt if nxt != -1 else stop
-            i = value_end
+            if not function_closed:
+                raise _Bad(f"value of {key!r} has no </parameter> (and no </function></tool_call>): may be cut off")
+            value_end = i = stop
             repairs.append("missing </parameter>")
         args[key] = _xml_value(text[value_start:value_end], props.get(key), repairs)
     return args
@@ -839,7 +955,11 @@ def _function_block(
         body_end, end = fe.start(), fe.end()
     else:
         close = text.find(_TC_CLOSE, body_start)
-        body_end = end = close if close != -1 else len(text)
+        if close == -1:
+            # Neither </function> nor </tool_call>: the reply stopped inside
+            # the call, so values (or whole parameters) may be missing.
+            raise _Bad("tool call was cut off (no </function> or </tool_call>)")
+        body_end = end = close
         if text.find("</function>", body_start, body_end) != -1:
             raise _Bad("unexpected text after </function>")
         if not ctx.allow_truncated:
@@ -856,17 +976,30 @@ def _function_block(
         repairs.extend(fixed)
         return "llama_function_tag", resolved, _parse_args(value, ctx, repairs), end
     schema = ctx.tools.schema(resolved)
-    return "qwen3_coder_xml", resolved, _xml_params(text, body_start, body_end, schema, repairs), end
+    # A last value without </parameter> is only trusted when both closing tags
+    # follow it: "</function>" alone at the end of the reply may be text inside
+    # a value that was cut off right there.
+    double_close = fe is not None and text.startswith(_TC_CLOSE, _skip_ws(text, fe.end()))
+    args = _xml_params(text, body_start, body_end, schema, repairs, function_closed=double_close)
+    return "qwen3_coder_xml", resolved, args, end
 
 
 def _parse_json_sequence(
-    body: str, ctx: Context, repairs: list[str], *, stop_at_text: bool = False, start: int = 0
+    body: str,
+    ctx: Context,
+    repairs: list[str],
+    *,
+    stop_at_text: bool = False,
+    start: int = 0,
+    allow_truncated: bool = False,
 ) -> tuple[list[tuple[str, dict[str, Any]]], int]:
     """Parse one or more JSON call objects. Returns ``(calls, end_offset)``.
 
     With ``stop_at_text`` parsing starts at ``start`` and ends at the first
     character that cannot start another JSON value (used for
     ``<|python_tag|>`` followed by prose); the offset returned is absolute.
+    ``allow_truncated`` lets a missing final bracket be closed; callers set it
+    only when the format's closing marker follows ``body``.
     """
     if not stop_at_text:
         body = _unfence(body.strip())
@@ -881,7 +1014,7 @@ def _parse_json_sequence(
         if stop_at_text and body[i] not in "{[":
             break
         try:
-            value, i, fixed = parse_prefix(body, i, allow_truncated=ctx.allow_truncated)
+            value, i, fixed = parse_prefix(body, i, allow_truncated=allow_truncated and ctx.allow_truncated)
         except JSONRepairError as exc:
             raise _Bad(f"tool call is not valid JSON ({exc})") from None
         repairs.extend(fixed)
@@ -936,9 +1069,10 @@ def extract_tool_call_tags(text: str, ctx: Context) -> Extraction:
             elif text[lead_i : lead_i + 1] in ("{", "[", "`"):
                 fmt = "hermes"
                 try:
-                    if not closed_tag and not ctx.allow_truncated:
-                        raise _Bad("tool call was cut off (no </tool_call>)")
-                    parsed, _ = _parse_json_sequence(body, ctx, repairs)
+                    # Without </tool_call> the JSON itself must be complete
+                    # and balanced: "<tool_call>{"name": "f"" was cut off,
+                    # and its arguments are never invented (H1, review 4).
+                    parsed, _ = _parse_json_sequence(body, ctx, repairs, allow_truncated=closed_tag)
                 except _Bad as first:
                     # An argument string may itself contain "</tool_call>" (for
                     # example a file being written). Parse the JSON from the
@@ -1054,18 +1188,26 @@ def extract_fenced(text: str, ctx: Context) -> Extraction:
     stripped = text.strip()
     if not stripped.startswith(("```", "~~~")):
         return out
-    fences = find_fences(text)
+    fences = find_fences(text, limit=2)
     if len(fences) != 1:
         return out
     f = fences[0]
-    start = text.find(stripped)
+    start = len(text) - len(text.lstrip())
     if f.start != start or f.end != start + len(stripped):
         return out  # prose before or after the block: an explanation
+    if not f.closed:
+        # The reply stopped inside the block: never a complete call. A
+        # tool-call fence is reported (unparsed); a JSON fence is just text.
+        if f.lang in _TOOL_FENCE_LANGS:
+            out.failures.append(Failure("fenced_json", f.start, "tool call was cut off (no closing fence)"))
+        return out
+    if f.info_rest:
+        return out  # ```json title=example.json: a file being shown, not a call
     inner = text[f.inner_start : f.inner_end]
     repairs: list[str] = []
     if f.lang in _TOOL_FENCE_LANGS:
         try:
-            parsed, _ = _parse_json_sequence(inner, ctx, repairs)
+            parsed, _ = _parse_json_sequence(inner, ctx, repairs, allow_truncated=True)
         except _Bad as exc:
             out.failures.append(Failure("fenced_json", f.start, str(exc)))
             return out
@@ -1100,8 +1242,27 @@ def extract_fenced(text: str, ctx: Context) -> Extraction:
 # ---------------------------------------------------------------------------
 
 _WHOLE_FENCE = re.compile(r"^```[A-Za-z_]*[ \t]*\r?\n(.*?)\r?\n?```$", re.DOTALL)
-_TRAILING_TOKENS = re.compile(r"(?:\s*(?:<\|eom_id\|>|<\|eot_id\|>|</tool_call>|<\|python_end\|>))+\s*$")
+_TRAILING_TOKENS = ("<|eom_id|>", "<|eot_id|>", "</tool_call>", "<|python_end|>")
 _LEADING_TOKENS = re.compile(r"^\s*(?:<\|python_tag\|>|<\|python_start\|>|<tool_call>)\s*")
+
+
+def _strip_trailing_tokens(body: str) -> str:
+    """Peel trailing whitespace and Llama/Hermes end tokens off ``body``.
+
+    A loop over ``endswith`` rather than a ``(\\s*token)+\\s*$`` search, which
+    backtracks quadratically over any long whitespace run in the reply
+    (M1, review 4). Each step removes at least one character.
+    """
+    end = len(body)
+    while True:
+        while end > 0 and body[end - 1].isspace():
+            end -= 1
+        for tok in _TRAILING_TOKENS:
+            if body.endswith(tok, 0, end):
+                end -= len(tok)
+                break
+        else:
+            return body[:end]
 
 
 def _whole_payload(text: str) -> tuple[int, int, str] | None:
@@ -1109,15 +1270,13 @@ def _whole_payload(text: str) -> tuple[int, int, str] | None:
     stripped = text.strip()
     if not stripped:
         return None
-    start = text.find(stripped)
+    start = len(text) - len(text.lstrip())
     end = start + len(stripped)
     body = stripped
     lead = _LEADING_TOKENS.match(body)
     if lead:
         body = body[lead.end() :]
-    trail = _TRAILING_TOKENS.search(body)
-    if trail:
-        body = body[: trail.start()]
+    body = _strip_trailing_tokens(body)
     m = _WHOLE_FENCE.match(body.strip())
     if m:
         body = m.group(1)
@@ -1133,7 +1292,8 @@ def extract_bare_json(text: str, ctx: Context) -> Extraction:
     if body[:1] not in "{[":
         return out
     try:
-        value, fixed = loads(body, allow_truncated=ctx.allow_truncated)
+        # No closing marker in this format: only balanced JSON is a call.
+        value, fixed = loads(body, allow_truncated=False)
         items = value if isinstance(value, list) else [value]
     except JSONRepairError:
         # Llama 3.x can emit several objects separated by ';'
@@ -1232,8 +1392,9 @@ _END_TOKENS = re.compile(
 )
 
 
+# One character or token per repetition (no nested quantifier).
 _TRAILING_RUN = re.compile(
-    r"(?:[ \t\r\n]+|"
+    r"(?:[ \t\r\n]|"
     + _END_TOKENS.pattern
     + "|"
     + _ds("tool calls end")
@@ -1292,6 +1453,11 @@ def _markdown() -> Any:
 
 
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
+# Conservative: any line (after LF, CRLF or a lone CR) whose leading run of spaces, tabs, block-quote and
+# list-marker characters holds a tab or 4 spaces might hold indented code.
+# (Linear: ``^`` only matches at line starts, and backtracking stays inside
+# one line's leading run.)
+_MAYBE_INDENTED = re.compile(r"(?:^|\r)[ >*+\-.)0-9]*(?:\t|    )", re.MULTILINE)
 
 
 def code_regions(text: str) -> list[tuple[int, int]]:
@@ -1304,6 +1470,11 @@ def code_regions(text: str) -> list[tuple[int, int]]:
     are found inside each inline block (paragraph, heading) with the
     CommonMark backtick-string rule, across line breaks.
     """
+    if "`" not in text and "~~~" not in text and not _MAYBE_INDENTED.search(text):
+        # No backtick, no tilde fence and no line indented by 4+ columns
+        # (after any block-quote or list markers): CommonMark has no code
+        # here, so the parser need not walk a large reply line by line.
+        return []
     line_starts = [0] + [m.end() for m in _LINE_BREAK.finditer(text)]
     line_starts.append(len(text) + 1)
 
@@ -1375,12 +1546,21 @@ def _filter_code(text: str, ex: Extraction) -> Extraction:
         return ex
     masked = text
     if ex.calls:
-        chars = list(text)
-        for c in ex.calls:
-            for i in range(c.start, min(c.end, len(chars))):
-                if chars[i] not in "\r\n":
-                    chars[i] = "x"
-        masked = "".join(chars)
+        # Each call becomes one line of "x": its arguments cannot open or
+        # close code, and the CommonMark parser does not walk the lines of a
+        # large argument (a 1 MB file being written) one by one. Only text
+        # before a call decides whether the call starts inside code.
+        pieces: list[str] = []
+        pos = 0
+        for a, b in sorted((c.start, min(c.end, len(text))) for c in ex.calls):
+            a = max(a, pos)
+            if b <= a:
+                continue
+            pieces.append(text[pos:a])
+            pieces.append("x" * (b - a))
+            pos = b
+        pieces.append(text[pos:])
+        masked = "".join(pieces)
     regions = code_regions(masked)
     starts = [a for a, _ in regions]
 
@@ -1449,10 +1629,41 @@ def _filter_position(text: str, ex: Extraction) -> Extraction:
     return Extraction(calls=ex.calls, failures=failures, extra_spans=ex.extra_spans, cleanups=ex.cleanups)
 
 
+#: A reply with more call markers than this, for one format, is left
+#: unrepaired without parsing each one. Real replies hold a handful of calls;
+#: thousands of markers are degenerate output, and parsing every one of them
+#: in Python would hold up the worker for a large reply.
+MAX_CALL_MARKERS = 1000
+
+_MARKERS: dict[Callable[[str, Context], Extraction], tuple[tuple[str, Any], ...]] = {
+    extract_deepseek: (("deepseek", _DS_CALL_BEGIN),),
+    extract_harmony: (("harmony", _HARMONY_TO),),
+    extract_gemma: (("gemma", _GEMMA_START),),
+    extract_mistral: (("mistral", _MISTRAL_TOKEN),),
+    extract_tool_call_tags: (("tool_call_tag", _TC_OPEN), ("function_tag", "<function=")),
+    extract_python_tag: (("llama_json", _PY_TAG),),
+}
+
+
+def _too_many_markers(fn: Callable[[str, Context], Extraction], text: str) -> Extraction | None:
+    for fmt, marker in _MARKERS.get(fn, ()):
+        if isinstance(marker, str):
+            many = text.count(marker) > MAX_CALL_MARKERS
+            first = text.find(marker)
+        else:
+            found = list(itertools.islice(marker.finditer(text), MAX_CALL_MARKERS + 1))
+            many = len(found) > MAX_CALL_MARKERS
+            first = found[0].start() if found else -1
+        if many:
+            reason = f"more than {MAX_CALL_MARKERS} tool call markers; left unrepaired"
+            return Extraction(failures=[Failure(fmt, first, reason)])
+    return None
+
+
 def extract_tagged(text: str, ctx: Context) -> Extraction:
     """Run the marker-based extractors; the first one that finds anything wins."""
     for fn in TAGGED:
-        ex = fn(text, ctx)
+        ex = _too_many_markers(fn, text) or fn(text, ctx)
         if ex:
             ex = _filter_position(text, _filter_code(text, ex))
             if ex:

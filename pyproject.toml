@@ -69,7 +69,7 @@ line-length = 120
 target-version = "py310"
 src = ["src", "tests"]
 # the reviewers' corpora are kept exactly as they wrote them
-extend-exclude = ["tests/corpus_reviewer.py", "tests/corpus_reviewer3.py"]
+extend-exclude = ["tests/corpus_reviewer.py", "tests/corpus_reviewer3.py", "tests/corpus_reviewer4.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]

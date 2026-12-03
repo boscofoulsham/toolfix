@@ -452,6 +452,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         keepalive=args.keepalive,
     )
     app = ToolfixApp(config)
+    # Start the worker processes for large replies now, so the first large
+    # reply does not wait for them to import.
+    app.offload.warm()
     shown_host = f"[{args.host}]" if family == socket.AF_INET6 else args.host
     print(
         f"toolfix {__version__} listening on http://{shown_host}:{port}/v1 -> {upstream} "

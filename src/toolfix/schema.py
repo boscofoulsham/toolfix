@@ -121,15 +121,22 @@ def _matches(value: Any, t: str) -> bool:
     return True  # unknown type keyword: do not judge
 
 
+def _int(s: str) -> int | None:
+    """``int(s)``, or ``None`` past Python's digit limit (a 5000-digit "integer")."""
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
 def _coerce_one(value: Any, t: str) -> tuple[bool, Any]:
     """Try to turn ``value`` into type ``t``. Returns ``(ok, new_value)``."""
     if isinstance(value, str):
         s = value.strip()
-        if t == "integer" and _INT_RE.match(s):
-            return True, int(s)
+        if t in {"integer", "number"} and _INT_RE.match(s):
+            n = _int(s)
+            return (False, value) if n is None else (True, n)
         if t == "number":
-            if _INT_RE.match(s):
-                return True, int(s)
             try:
                 f = float(s)
             except ValueError:

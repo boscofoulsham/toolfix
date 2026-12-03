@@ -20,13 +20,19 @@ cannot be repaired without guessing, :class:`JSONRepairError` is raised.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
 __all__ = ["JSONRepairError", "loads", "parse_prefix"]
 
 _NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
-_TRAILING_NUMBER = re.compile(r"(?<![\w\"'])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d*)?$|[-+]$")
+# Unambiguous (``\d+(?:\.\d*)?`` rather than ``\d+\.?\d*``) so a long digit
+# run that does not end the text fails in linear time.
+_TRAILING_NUMBER = re.compile(r"(?<![\w\"'])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d*)?$|[-+]$")
+# runs of string characters that need no escape handling or repair note
+_PLAIN_DQ = re.compile(r'[^"\\\n\r\t]+')
+_PLAIN_SQ = re.compile(r"[^'\\\n\r\t]+")
 _IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$\-]*")
 _WS = " \t\r\n"
 _LITERALS = {
@@ -56,6 +62,23 @@ def _reject_constant(name: str) -> Any:
 
 class JSONRepairError(ValueError):
     """Raised when text cannot be turned into JSON without guessing."""
+
+
+def _finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        # 1e999 would become Infinity, which is not JSON
+        raise JSONRepairError(f"number {raw[:20]!r} is out of range")
+    return value
+
+
+def _number(raw: str) -> int | float:
+    if "." in raw or "e" in raw or "E" in raw:
+        return _finite_float(raw)
+    try:
+        return int(raw)
+    except ValueError:  # more digits than Python's int conversion limit
+        raise JSONRepairError(f"number with {len(raw)} digits is too long") from None
 
 
 class _Truncated(Exception):
@@ -101,10 +124,7 @@ class _Parser:
         m = _NUMBER.match(self.text, self.pos)
         if m and (ch == "-" or ch.isdigit()):
             self.pos = m.end()
-            raw = m.group(0)
-            if "." in raw or "e" in raw or "E" in raw:
-                return float(raw)
-            return int(raw)
+            return _number(m.group(0))
         m = _IDENT.match(self.text, self.pos)
         if m and m.group(0) in _LITERALS:
             value, repair = _LITERALS[m.group(0)]
@@ -200,7 +220,13 @@ class _Parser:
         self.pos += 1
         out: list[str] = []
         text, n = self.text, len(self.text)
+        plain = _PLAIN_DQ if quote == '"' else _PLAIN_SQ
         while True:
+            # copy a run of ordinary characters in one step (C speed)
+            m = plain.match(text, self.pos)
+            if m:
+                out.append(m.group())
+                self.pos = m.end()
             if self.pos >= n:
                 # Never close a truncated string: the value would be a guess.
                 raise self._fail("unterminated string")
@@ -317,7 +343,9 @@ def loads(text: str, *, allow_truncated: bool = True) -> tuple[Any, list[str]]:
     if not isinstance(text, str):
         raise JSONRepairError(f"expected text, got {type(text).__name__}")
     try:
-        return json.loads(text, parse_constant=_reject_constant), []
+        return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float), []
+    except JSONRepairError:
+        raise
     except (ValueError, RecursionError):
         pass
     value, end, repairs = parse_prefix(text, 0, allow_truncated=allow_truncated)
