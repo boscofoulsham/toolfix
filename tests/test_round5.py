@@ -465,7 +465,7 @@ def test_l3_replies_made_of_code_fences_take_linear_time(unit):
 
 def test_l3_readme_states_the_slow_case():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "made almost entirely of code-fence lines, at up to about 1.4 s per MB" in readme
+    assert "made almost entirely of code-fence lines, at about 1.4 to 1.6 s per MB" in readme
     assert "1 MB pathological reply takes under half a second" not in readme
 
 

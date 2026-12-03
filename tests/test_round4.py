@@ -286,16 +286,20 @@ PATHOLOGICAL = {
 
 
 @pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
-def test_one_megabyte_of_pathological_input_takes_under_half_a_second(name):
+def test_one_megabyte_of_pathological_input_takes_under_a_second(name):
+    # Quadratic behaviour takes minutes at 1 MB (hours for the old regexes),
+    # so this bound only has to separate linear from not. The README quotes
+    # what was measured (about 0.1 s each on a quiet machine, 0.3 s on a busy
+    # one); under coverage on a busy 2-CPU machine 0.8 s was seen.
     content = PATHOLOGICAL[name]
     assert len(content) >= MB
     best = float("inf")
-    for _ in range(2):  # the better of two runs: this tests complexity, not machine noise
+    for _ in range(3):  # the best of three runs: this tests complexity, not machine noise
         t = time.perf_counter()
         for finish in ("stop", "length"):
             run(content, finish, opts=Options(reasoning="lone-close"))
         best = min(best, (time.perf_counter() - t) / 2)
-    assert best < 0.5, f"{name}: {best:.2f}s"
+    assert best < 1.0, f"{name}: {best:.2f}s"
 
 
 def test_regexes_that_were_quadratic_are_linear():
