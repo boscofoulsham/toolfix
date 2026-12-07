@@ -2,6 +2,8 @@
 
 A small OpenAI-compatible proxy that sits between your coding agent and a local model server (Ollama, vLLM, LM Studio, llama.cpp) and repairs broken tool calls, so the agent stops stalling.
 
+**Want to try it?** Follow the [Quick start](#quick-start-about-5-minutes).
+
 ## Why
 
 I kept pointing tool-using agents at local open-weight models and watching them stall: the model had clearly decided to call a tool, but the call came back as text in `content` (Hermes JSON, Qwen3-Coder XML, `[TOOL_CALLS]`, bare JSON), wrapped in `<think>`, slightly malformed, or not at all. Server-side parsers fix this per model and per release, and they lag behind new models. toolfix fixes it once, in front of any OpenAI-compatible server, and leaves everything else alone.
@@ -85,23 +87,98 @@ toolfix 0.1.0 listening on http://127.0.0.1:47203/v1 -> http://127.0.0.1:47250 (
 toolfix: 200 POST /v1/chat/completions model=qwen3-coder-xml stream=no repaired format=qwen3_coder_xml calls=1 retries=0 238ms
 ```
 
-## Quickstart
+## Quick start (about 5 minutes)
 
-You need [uv](https://docs.astral.sh/uv/) (or pip) and Python 3.10 or newer.
+You need: a terminal, [Git](https://git-scm.com/downloads), and [uv](https://docs.astral.sh/uv/getting-started/installation/) (it fetches Python 3.10 or newer for you). No API key and no account. Steps 1 to 4 need no model at all. Step 5 needs a local model server such as [Ollama](https://ollama.com/download).
 
-```sh
-# 1. start the proxy in front of your model server (Ollama here)
-uvx toolfix serve --upstream http://localhost:11434
+### 1. Install uv
 
-# 2. point your agent's OpenAI-compatible base URL at the proxy
-#    http://127.0.0.1:4000/v1   (any API key; it is passed through untouched)
-```
-
-Check whether your model needs it at all (sends one canned tool-calling request straight to the model server and shows raw vs repaired):
+macOS or Linux:
 
 ```sh
-uvx toolfix test --upstream http://localhost:11434 --model qwen3-coder:30b
+curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+Open a new terminal, then check it worked:
+
+```sh
+uv --version
+```
+
+### 2. Get the code and install it
+
+```sh
+git clone https://github.com/boscofoulsham/toolfix.git
+cd toolfix
+uv sync
+uv run toolfix --version
+```
+
+You should see `toolfix 0.1.0`.
+
+### 3. Try it on a saved response
+
+This repairs a broken tool call from a file. Nothing is sent anywhere.
+
+```sh
+uv run toolfix parse examples/qwen3-coder-response.json --tools examples/tools.json
+```
+
+You should see this at the end (the full output is in [Real output](#real-output)):
+
+```text
+after (finish_reason=tool_calls):
+  content: "I'll read the failing test first, then run it on its own."
+  tool_calls[0]: read_file {"path": "tests/test_invoice.py", "max_lines": 80}
+  tool_calls[1]: run_command {"command": "pytest tests/test_invoice.py -q", "timeout_seconds": 120}
+```
+
+### 4. Try the real proxy with a fake model
+
+This starts `toolfix serve` in front of a fake model server and sends it one request.
+
+```sh
+uv run python examples/demo.py
+```
+
+The first line should read `x-toolfix: repaired  x-toolfix-format: qwen3_coder_xml`.
+
+### 5. Use it with your own model
+
+Start your model server first. For Ollama, install it, then pull a tool-calling model you like (`ollama pull qwen3-coder:30b` is a large download, so pick a smaller one if you are short of space). Then start toolfix in front of it:
+
+```sh
+uv run toolfix serve --upstream http://localhost:11434
+```
+
+Leave that terminal open. In a second terminal, in the same folder, check whether your model needs toolfix at all:
+
+```sh
+uv run toolfix test --upstream http://localhost:11434 --model YOUR-MODEL-NAME
+```
+
+The last line starts with `verdict:` and one of `native`, `normalised`, `repaired`, `unparsed` or `no tool call`.
+
+Finally, point your agent at `http://127.0.0.1:4000/v1` (any API key works; it is passed through untouched). Click paths for Cline and opencode are in [Configuration](#configuration). For other servers, change `--upstream` using the table there.
+
+Once you have tried it, you can run it without a clone: `uvx toolfix serve --upstream http://localhost:11434`.
+
+### If something goes wrong
+
+| What you see | Fix |
+| --- | --- |
+| `command not found: uv` | Open a new terminal after installing uv. If it still fails, follow the [uv install guide](https://docs.astral.sh/uv/getting-started/installation/). |
+| `toolfix test: could not reach ...` (exit code 4) | Your model server is not running, or the port is wrong. Start it, and check `--upstream` against the table in [Configuration](#configuration). |
+| `--upstream must be an http:// or https:// URL` | Include the scheme, for example `http://localhost:11434`. |
+| Port 4000 is in use (exit code 2) | Add `--port 4001` and use `http://127.0.0.1:4001/v1` in your agent. |
+| `toolfix: command not found` | Run it as `uv run toolfix ...` from inside the `toolfix` folder. |
+| `no tool call` verdict | The model did not try to call a tool. Try a model that supports tools. |
 
 ## Usage
 
